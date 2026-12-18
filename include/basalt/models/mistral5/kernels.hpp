@@ -35,14 +35,21 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 /// out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * w: a block's read of the streams through its norm.
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
                void* stream);
-/// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r].
+/// Two read_norm calls of the same streams (a block's routed experts' input and its mixer's) in one launch.
+void read_norm2(const float* streams, const float* logit_a, const float* w_a, float* out_a, const float* logit_b,
+                const float* w_b, float* out_b, float eps, int rows, int width, void* stream);
+/// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r]; with an addend the
+/// update is addend[r] + update[r], as a separate add would have left it.
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream);
+                   int rows, int width, void* stream, const float* addend = nullptr);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
+/// relu2 of x [rows][n_in] (n_in a multiple of 32) as q8_1 blocks into xq, the bits native_quantize_q8_1 gives relu2's
+/// output: the product that reads it skips the quantize launch.
+void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
@@ -109,17 +116,24 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 /// apart.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* stream);
+/// gdp_gate_norm with its output as q8_1 blocks into xq (the bits native_quantize_q8_1 gives it, rows of heads * kGdpV).
+void gdp_gate_norm_q8_1(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                        void* xq, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), or BF16 (the MTP block's).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2 };
-/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16.
+/// 128 values), BF16 (the MTP block's under FP8/int8), or NVFP4 (Hadamard-rotated K/V, E2M1 codes + E4M3 scale per 16 values).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3 };
+/// Bytes of one cached position: key then value, 256 values each, then scales (4 fp32 for FP8/int8, 32 E4M3 for NVFP4).
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
+constexpr size_t kv_row_bytes(KvFmt f) {
+    return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim
+         : f == KvFmt::Nvfp4 ? (size_t) kSdsaHeadDim + 2 * ((size_t) kSdsaHeadDim / 16)
+                             : 2 * (size_t) kSdsaHeadDim + 16;
+}
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
@@ -145,9 +159,12 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
-/// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1.
+/// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
+/// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
-              void* stream);
+              void* scratch, void* stream);
+/// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
+size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

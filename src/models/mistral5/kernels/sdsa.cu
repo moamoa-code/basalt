@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -91,6 +92,26 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
     }
     const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
     if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+}
+
+// Block per row (256 threads = kSdsaHeadDim): Hadamard-rotate K and V, quantize per 16 values to E2M1 + E4M3 scale.
+__global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_kernel(const float* __restrict__ k,
+                                                                      const float* __restrict__ v, int64_t ld,
+                                                                      const int32_t* __restrict__ pos,
+                                                                      uint8_t* __restrict__ cache) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    __shared__ float xs[kSdsaHeadDim];
+    uint8_t* row = cache + (size_t) pos[r] * kv_row_bytes(KvFmt::Nvfp4);
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const float* src = (part == 0 ? k : v) + (size_t) r * ld;
+        const float y = basalt::kernels::kv4_hadamard256(src[d], xs, d);
+        const uint32_t sc = basalt::kernels::kv4_group_scale(basalt::kernels::kv4_amax16(y));
+        const uint32_t c = basalt::kernels::kv4_group_code(y, basalt::kernels::kv4_e4m3_value(sc));
+        const uint32_t next = __shfl_down_sync(0xffffffffu, c, 1);
+        if ((d & 1) == 0) row[part * (kSdsaHeadDim / 2) + (d >> 1)] = (uint8_t) (c | (next << 4));
+        if ((d & 15) == 0) row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (d >> 4)] = (uint8_t) sc;
+    }
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -314,9 +335,94 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// Block per scored row: the top_k threshold by a radix select (8 bits a pass), then the keys above it and the first ties
-// in position order.
+// The top_k keys of a row: the threshold by a radix select (8 bits a pass), then the keys above it and the first ties in
+// position order. A short row is one block's work. A long row among few is split in two stages so that more blocks work
+// on it: each block takes the top_k of its chunk of the row, and one block takes the top_k of those candidates. A key
+// among the row's top_k is among the top_k of its own chunk, and the candidates stay in position order, so both ways give
+// the same keys in the same order.
 constexpr int kTopThreads = 1024;
+constexpr int kTopChunkKeys = 32768;   // the keys of a chunk, at least
+constexpr int kTopMaxChunks = 64;
+
+struct TopShared {
+    uint32_t hist[256];
+    uint32_t prefix, want;
+    int warp_cnt[kTopThreads / 32];
+    int wt[kTopThreads / 32];
+    int base;
+};
+
+// The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
+// in index order. elem(i, key) gives an element's key, or false for a hole.
+template <class Elem, class Out>
+__device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    uint32_t pre = 0, mask = 0;
+    uint32_t want = take;   // keys still to take at or below the prefix
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += kTopThreads) sm.hist[i] = 0;
+        __syncthreads();
+        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
+            uint32_t k;
+            if (elem(i, k) && (k & mask) == pre) atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0;
+            int d = 255;
+            for (; d > 0; --d) {
+                if (acc + sm.hist[d] >= want) break;
+                acc += sm.hist[d];
+            }
+            sm.prefix = pre | ((uint32_t) d << shift);
+            sm.want = want - acc;
+        }
+        __syncthreads();
+        pre = sm.prefix;
+        want = sm.want;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // pre: the threshold key; want: the ties to take (the lowest indices first)
+    const uint32_t thr = pre;
+    if (threadIdx.x == 0) sm.base = 0;
+    __syncthreads();
+    int ties_taken = 0;   // block-uniform
+    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
+        const int64_t i = c0 + threadIdx.x;
+        uint32_t k = 0;
+        const bool valid = i < n && elem(i, k);
+        const bool above = valid && k > thr, tie = valid && k == thr;
+        // the ties before this one in the chunk
+        const unsigned tb = __ballot_sync(0xffffffffu, tie);
+        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+        if (lane == 0) sm.wt[w] = __popc(tb);
+        __syncthreads();
+        int before_t = 0, all_t = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w) before_t += sm.wt[j];
+            all_t += sm.wt[j];
+        }
+        const unsigned lt = (1u << lane) - 1u;
+        const int my_t = ties_taken + before_t + __popc(tb & lt);
+        const bool keep = above || (tie && my_t < (int) want);
+        const unsigned kb = __ballot_sync(0xffffffffu, keep);
+        __syncthreads();
+        if (lane == 0) sm.warp_cnt[w] = __popc(kb);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w) before += sm.warp_cnt[j];
+            total += sm.warp_cnt[j];
+        }
+        if (keep) out(sm.base + before + __popc(kb & lt), i);
+        ties_taken += all_t;
+        __syncthreads();
+        if (threadIdx.x == 0) sm.base += total;
+        __syncthreads();
+    }
+}
+
+// Block per scored row, the row whole.
 __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                const int32_t* __restrict__ pos, int top_k,
                                                                int32_t* __restrict__ sel) {
@@ -324,74 +430,52 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
     const int64_t n = (int64_t) pos[r] + 1;
     if (n <= top_k) return;
     const float* s = scores + (size_t) r * ld;
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t prefix, want_s;
-    __shared__ int warp_cnt[kTopThreads / 32];
-    __shared__ int base;
-    uint32_t pre = 0, mask = 0;
-    uint32_t want = (uint32_t) top_k;   // keys still to take at or below the prefix
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kTopThreads) hist[i] = 0;
-        __syncthreads();
-        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
-            const uint32_t k = order_key(s[i]);
-            if ((k & mask) == pre) atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + hist[d] >= want) break;
-                acc += hist[d];
-            }
-            prefix = pre | ((uint32_t) d << shift);
-            want_s = want - acc;
-        }
-        __syncthreads();
-        pre = prefix;
-        want = want_s;
-        mask |= 255u << shift;
-        __syncthreads();
-    }
-    // pre: the threshold key; want: the ties to take (the lowest positions first)
-    const uint32_t thr = pre;
-    if (threadIdx.x == 0) base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
-        const uint32_t k = i < n ? order_key(s[i]) : 0u;
-        const bool above = i < n && k > thr, tie = i < n && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        __shared__ int wt[kTopThreads / 32];
-        if (lane == 0) wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += wt[j];
-            all_t += wt[j];
-        }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool take = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, take);
-        __syncthreads();
-        if (lane == 0) warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += warp_cnt[j];
-            total += warp_cnt[j];
-        }
-        if (take) sel[(size_t) r * top_k + base + before + __popc(kb & lt)] = (int32_t) i;
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0) base += total;
-        __syncthreads();
-    }
+    __shared__ TopShared sm;
+    top_select(
+        sm, n, (uint32_t) top_k, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+        [&](int rank, int64_t i) { sel[(size_t) r * top_k + rank] = (int32_t) i; });
+}
+
+// Grid (chunk, row): the top of the chunk's keys, as (key, position) in position order, and how many there are.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                     const int32_t* __restrict__ pos, int top_k, int chunk,
+                                                                     int chunks, uint64_t* __restrict__ cand,
+                                                                     int* __restrict__ count) {
+    const int c = blockIdx.x, r = blockIdx.y;
+    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
+    if (n <= top_k || c0 >= n) return;
+    const int64_t m = min((int64_t) chunk, n - c0);
+    const uint32_t take = (uint32_t) min((int64_t) top_k, m);
+    const float* s = scores + (size_t) r * ld + c0;
+    uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
+    if (threadIdx.x == 0) count[(size_t) r * chunks + c] = (int) take;
+    __shared__ TopShared sm;
+    top_select(
+        sm, m, take, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+        [&](int rank, int64_t i) { o[rank] = ((uint64_t) order_key(s[i]) << 32) | (uint32_t) (c0 + i); });
+}
+
+// Block per scored row: the top_k of the chunks' candidates.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
+                                                                     int chunks, const uint64_t* __restrict__ cand,
+                                                                     const int* __restrict__ count,
+                                                                     int32_t* __restrict__ sel) {
+    const int r = blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    const int used = (int) ((n + chunk - 1) / chunk);
+    const uint64_t* cr = cand + (size_t) r * chunks * top_k;
+    const int* nr = count + (size_t) r * chunks;
+    __shared__ TopShared sm;
+    top_select(
+        sm, (int64_t) used * top_k, (uint32_t) top_k,
+        [&](int64_t i, uint32_t& k) {
+            const int c = (int) (i / top_k), j = (int) (i - (int64_t) c * top_k);
+            if (j >= nr[c]) return false;
+            k = (uint32_t) (cr[i] >> 32);
+            return true;
+        },
+        [&](int rank, int64_t i) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
 }
 
 // grid (chunk, row): the chunk's kAttnChunk keys of the row in tiles of kAttnKeys on the BF16 tensor cores, online
@@ -430,9 +514,17 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// Four elements of a cache row from element i (a multiple of 4) as BF16, exact: codes widen, BF16 rows copy.
+// Four elements of a cache row from element i (a multiple of 4) as BF16: codes widen, BF16 copies, NVFP4 premultiplies its 16-value scale.
 __device__ __forceinline__ uint2 kv_bf16x4(const uint8_t* row, int part, int i, KvFmt f) {
     if (f == KvFmt::Bf16) return *reinterpret_cast<const uint2*>(row + 2 * ((size_t) part * kSdsaHeadDim + i));
+    if (f == KvFmt::Nvfp4) {
+        const uint8_t* cb = row + part * (kSdsaHeadDim / 2) + (i >> 1);
+        const uint8_t b0 = cb[0], b1 = cb[1];
+        const float s = basalt::kernels::kv4_e4m3_value(row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (i >> 4)]) * 16384.0f;
+        return make_uint2(
+            pack_bf16(basalt::kernels::kv4_e2m1_value14(b0 & 15u) * s, basalt::kernels::kv4_e2m1_value14(b0 >> 4) * s),
+            pack_bf16(basalt::kernels::kv4_e2m1_value14(b1 & 15u) * s, basalt::kernels::kv4_e2m1_value14(b1 >> 4) * s));
+    }
     const uint32_t c4 = *reinterpret_cast<const uint32_t*>(row + part * kSdsaHeadDim + i);
     float x[4];
 #pragma unroll
@@ -454,17 +546,19 @@ struct AttnSmem {
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255: in the dots a warp the keys 8 (w % 4) .. +8 over its
 // group's dims; in the output a warp its group's dims 32 (w % 4) .. +32.
+template <bool DIRECT>
 __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __restrict__ q, int64_t ld_q,
                                                               const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
                                                               int heads, int top_k, float scale,
                                                               const uint8_t* __restrict__ cache, int fmt, int chunks,
-                                                              Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+                                                              Part* __restrict__ parts, float* __restrict__ outs,
+                                                              float* __restrict__ out, int r0) {
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
-    const int64_t k0 = (int64_t) c * kAttnChunk;
+    const int64_t k0 = DIRECT ? 0 : (int64_t) c * kAttnChunk;
     if (k0 >= nk) return;
-    const int64_t k1 = min(nk, k0 + kAttnChunk);
+    const int64_t k1 = DIRECT ? nk : min(nk, k0 + kAttnChunk);
     const KvFmt f = (KvFmt) fmt;
     const size_t rb = kv_row_bytes(f);
     __shared__ __align__(16) AttnSmem sm;
@@ -472,7 +566,27 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
     const int grp = warp >> 2, wq = warp & 3;
     // the warp's query fragments over its group's dims, BF16, in registers for the chunk
     uint32_t qa[8][4];
-    {
+    if (f == KvFmt::Nvfp4) {
+        static_assert(kAttnThreads == kSdsaHeadDim, "NVFP4 Hadamard expects 256 threads per block");
+        float* qtmp = reinterpret_cast<float*>(&sm.v[0][0]);
+        const float* qr = q + (size_t) r * ld_q;
+        const int d = threadIdx.x;
+        for (int h = 0; h < heads; ++h) {
+            const float y = basalt::kernels::kv4_hadamard256(qr[(size_t) h * kSdsaHeadDim + d], qtmp, d);
+            sm.k[h][d] = __float2bfloat16_rn(y);
+        }
+        for (int h = heads; h < kSdsaMaxHeads; ++h) sm.k[h][d] = __float2bfloat16_rn(0.f);
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = grp * 128 + ks * 16 + 2 * t;
+            qa[ks][0] = *reinterpret_cast<const uint32_t*>(&sm.k[g][d0]);
+            qa[ks][1] = *reinterpret_cast<const uint32_t*>(&sm.k[g + 8][d0]);
+            qa[ks][2] = *reinterpret_cast<const uint32_t*>(&sm.k[g][d0 + 8]);
+            qa[ks][3] = *reinterpret_cast<const uint32_t*>(&sm.k[g + 8][d0 + 8]);
+        }
+        __syncthreads();
+    } else {
         const float* qr = q + (size_t) r * ld_q;
         auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
@@ -506,7 +620,9 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             float sc = 0.f;
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                sc = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
+                sc = (f == KvFmt::Bf16 || f == KvFmt::Nvfp4)
+                         ? 1.f
+                         : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
             }
             (j < 2 ? sm.ks[j] : sm.vs[j - 2])[kk] = sc;
         }
@@ -579,26 +695,69 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
         }
         __syncthreads();
     }
-    const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
+    if constexpr (DIRECT) {
+        const float inv0 = 1.0f / sm.l[g];
+        const float inv1 = (g + 8 < heads) ? 1.0f / sm.l[g + 8] : 0.f;
+        if (f == KvFmt::Nvfp4) {
+            static_assert(sizeof(sm.k) + sizeof(sm.v) >= (kSdsaMaxHeads + 1) * kSdsaHeadDim * sizeof(float),
+                          "AttnSmem k+v too small for direct NVFP4 Hadamard");
+            __syncthreads();
+            float* buf = reinterpret_cast<float*>(&sm.k[0][0]);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-        if (g < heads) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
-        if (g + 8 < heads) *reinterpret_cast<float2*>(outs + (pi + g + 8) * kSdsaHeadDim + d) = make_float2(o[j][2], o[j][3]);
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads) {
+                    buf[g * kSdsaHeadDim + d] = o[j][0] * inv0;
+                    buf[g * kSdsaHeadDim + d + 1] = o[j][1] * inv0;
+                }
+                if (g + 8 < heads) {
+                    buf[(g + 8) * kSdsaHeadDim + d] = o[j][2] * inv1;
+                    buf[(g + 8) * kSdsaHeadDim + d + 1] = o[j][3] * inv1;
+                }
+            }
+            __syncthreads();
+            float* xs = buf + kSdsaMaxHeads * kSdsaHeadDim;
+            const int d = threadIdx.x;
+            for (int h = 0; h < heads; ++h) {
+                const float val = basalt::kernels::kv4_hadamard256(buf[h * kSdsaHeadDim + d], xs, d);
+                out[((size_t) r * heads + h) * kSdsaHeadDim + d] = val;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                        make_float2(o[j][0] * inv0, o[j][1] * inv0);
+                if (g + 8 < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                        make_float2(o[j][2] * inv1, o[j][3] * inv1);
+            }
+        }
+    } else {
+        const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+            if (g < heads) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
+            if (g + 8 < heads) *reinterpret_cast<float2*>(outs + (pi + g + 8) * kSdsaHeadDim + d) = make_float2(o[j][2], o[j][3]);
+        }
+        if (threadIdx.x < heads) parts[pi + threadIdx.x] = {sm.m[threadIdx.x], sm.l[threadIdx.x]};
     }
-    if (threadIdx.x < heads) parts[pi + threadIdx.x] = {sm.m[threadIdx.x], sm.l[threadIdx.x]};
 }
 
-// Block per row: each head's chunks merged in order.
+// Block per row: each head's chunks merged in order (and inverse Hadamard-rotated when V was stored in NVFP4).
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
-                                                             float* __restrict__ out, int r0) {
-    const int r = r0 + blockIdx.x, rs = blockIdx.x;
+                                                             float* __restrict__ out, int fmt, int r0) {
+    static_assert(kAttnThreads == kSdsaHeadDim, "merge_kernel expects 256 threads per block");
+    const int r = r0 + blockIdx.x, rs = blockIdx.x, d = threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
-    for (int i = threadIdx.x; i < heads * kSdsaHeadDim; i += kAttnThreads) {
-        const int h = i / kSdsaHeadDim, d = i % kSdsaHeadDim;
+    const KvFmt f = (KvFmt) fmt;
+    __shared__ float xs[kSdsaHeadDim];
+    for (int h = 0; h < heads; ++h) {
         float M = -INFINITY;
         for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
         float L = 0.f, O = 0.f;
@@ -608,7 +767,9 @@ __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __re
             L += parts[pi].l * a;
             O += outs[pi * kSdsaHeadDim + d] * a;
         }
-        out[((size_t) r * heads + h) * kSdsaHeadDim + d] = O / L;
+        float val = O / L;
+        if (f == KvFmt::Nvfp4) val = basalt::kernels::kv4_hadamard256(val, xs, d);
+        out[((size_t) r * heads + h) * kSdsaHeadDim + d] = val;
     }
 }
 
@@ -621,7 +782,11 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    if (c.fmt == KvFmt::Nvfp4) {
+        kv_store_nvfp4_kernel<<<rows, kSdsaHeadDim, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv);
+    } else {
+        kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    }
     check("kv_store");
 }
 
@@ -644,10 +809,45 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     check("idx_scores");
 }
 
+static int multiprocessors() {
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        return std::max(n, 1);
+    }();
+    return sms;
+}
+
+// The chunks a call's rows are split into: one when the rows already fill the card. Splitting is only chosen when the
+// call's blocks, rows times chunks, fit the card's multiprocessors, so the scratch below bounds every call.
+static int top_chunks(int rows, int64_t max_keys) {
+    const int64_t by_keys = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
+    return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, multiprocessors() / std::max(rows, 1), kTopMaxChunks}));
+}
+
+size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
+    const int64_t by_keys = std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks);
+    if (by_keys < 2 || rows >= multiprocessors()) return 0;
+    const int64_t blocks = std::min<int64_t>(multiprocessors(), (int64_t) rows * by_keys);
+    return (size_t) blocks * (top_k * sizeof(uint64_t) + sizeof(int)) + 256;
+}
+
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
-              void* stream) {
+              void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    idx_topk_kernel<<<rows, kTopThreads, 0, (cudaStream_t) stream>>>(scores, ld, pos, top_k, sel);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int chunks = top_chunks(rows, max_keys);
+    if (chunks < 2) {
+        idx_topk_kernel<<<rows, kTopThreads, 0, st>>>(scores, ld, pos, top_k, sel);
+    } else {
+        const int chunk = (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024);
+        auto* cand = static_cast<uint64_t*>(scratch);
+        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+        idx_topk_chunk_kernel<<<dim3((unsigned) chunks, (unsigned) rows), kTopThreads, 0, st>>>(scores, ld, pos, top_k, chunk,
+                                                                                               chunks, cand, count);
+        idx_topk_merge_kernel<<<rows, kTopThreads, 0, st>>>(pos, top_k, chunk, chunks, cand, count, sel);
+    }
     check("idx_topk");
 }
 
@@ -662,18 +862,23 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows >= 64) {
+        attend_kernel<true><<<dim3(1u, (unsigned) rows), kAttnThreads, 0, st>>>(
+            q, ld_q, pos, sel, heads, top_k, scale, c.kv, (int) c.fmt, 1, nullptr, nullptr, out, 0);
+        check("sdsa_attend");
+        return;
+    }
     const int chunks = attn_chunks(top_k, max_keys);
     const int slice = std::min(rows, kAttnSlice);
     Part* parts = static_cast<Part*>(scratch);
     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
-    const cudaStream_t st = (cudaStream_t) stream;
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        attend_kernel<<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, (int) c.fmt, chunks, parts, outs,
-                                                                                      r0);
-        merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, r0);
+        attend_kernel<false><<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(
+            q, ld_q, pos, sel, heads, top_k, scale, c.kv, (int) c.fmt, chunks, parts, outs, nullptr, r0);
+        merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, (int) c.fmt, r0);
     }
     check("sdsa_attend");
 }

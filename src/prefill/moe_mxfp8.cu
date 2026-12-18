@@ -278,9 +278,10 @@ struct GemmArgs {
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     int n, w_cols, half;
-    float gate_softcap, up_softcap;
+    float gate_softcap, up_softcap, relu2_clamp;
     bool gelu;
 };
 
@@ -734,11 +735,26 @@ __global__ __launch_bounds__(kThreads, kMinBlocksBf16) void gemm_w4_bf16_kernel(
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int col = rb * kBR + warp_n * 32 + r * 8 + 2 * tig;
-                const float v0 = acc[mt][r][2 * h], v1 = acc[mt][r][2 * h + 1];
-                if (a.dst_f16)
+                float v0 = acc[mt][r][2 * h], v1 = acc[mt][r][2 * h + 1];
+                if (a.relu2_clamp > 0.0f) {
+                    const float c = a.relu2_clamp;
+                    auto sq_relu = [c](float x) {
+                        if (x <= 0.0f) return 0.0f;
+                        const float t = c * tanhf(x / c);
+                        return t * t;
+                    };
+                    v0 = sq_relu(v0);
+                    v1 = sq_relu(v1);
+                }
+                if (a.dst_bf16) {
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
+                    *reinterpret_cast<uint32_t*>(a.dst_bf16 + out_row * a.ld_dst + col) =
+                        *reinterpret_cast<const uint32_t*>(&b2);
+                } else if (a.dst_f16) {
                     *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
-                else
+                } else {
                     *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
+                }
             }
         }
     }
@@ -899,12 +915,14 @@ void run(const Product& p, void* stream) {
     a.dst_ids = p.dst_ids;
     a.dst = p.dst;
     a.dst_f16 = p.dst_f16;
+    a.dst_bf16 = p.dst_bf16;
     a.ld_dst = p.ld_dst;
     a.n = p.n;
     a.w_cols = (int) p.w_cols;
     a.half = (int) (p.w_rows / 2);
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
+    a.relu2_clamp = p.relu2_clamp;
     a.gelu = p.gelu;
     const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
     cudaStream_t s = (cudaStream_t) stream;

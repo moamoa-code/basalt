@@ -86,7 +86,11 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     const size_t lat_act_b = std::max(prefill::mxfp8::act_bytes(R, LT), (size_t) R * LT * 2);
     const size_t h_act_b = std::max(prefill::mxfp8::act_bytes(P, F), (size_t) P * F * 2);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    sum += lat_act_b + h_act_b + (uint64_t) (g.n_expert + 1) * 4;
+#else
     sum += lat_act_b + h_act_b + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
+#endif
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -107,7 +111,11 @@ bool PromptPath::alloc_all(std::string& err) {
     xq_lat_ = a(std::max(prefill::mxfp8::act_bytes(R, LT), (size_t) R * LT * 2));
     xq_h_ = a(std::max(prefill::mxfp8::act_bytes(P, F), (size_t) P * F * 2));
     blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    h_ = nullptr;
+#else
     h_ = (float*) a((size_t) P * F * 4);
+#endif
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
@@ -340,15 +348,19 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     up.blk_off = blk_;
     up.blocks = prefill::mxfp8::max_blocks(P, NE);
     up.ids = tok_;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    up.dst = nullptr;
+    up.dst_bf16 = static_cast<uint16_t*>(xq_h_);
+    up.relu2_clamp = g.clamp;
+#else
     up.dst = h_;
+#endif
     up.ld_dst = F;
     up.w_mxfp4 = true;
     up.act_bf16 = kUseBf16;
     prefill::mxfp8::run(up, st);
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100)
     relu2(h_, h_, (int64_t) P * F, g.clamp, st);
-#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
-    bk::f32_to_bf16_bulk(h_, static_cast<uint16_t*>(xq_h_), (int64_t) P * F, st);
-#else
     prefill::mxfp8::quantize_tokens(h_, P, F, F, xq_h_, st);
 #endif
     prefill::mxfp8::Product dn = up;
@@ -360,6 +372,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     dn.ids = nullptr;
     dn.dst_ids = dst_;
     dn.dst = out;
+    dn.dst_bf16 = nullptr;
+    dn.relu2_clamp = 0.0f;
     dn.ld_dst = LT;
     dn.act_bf16 = kUseBf16;
     prefill::mxfp8::run(dn, st);

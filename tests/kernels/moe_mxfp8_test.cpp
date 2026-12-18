@@ -182,10 +182,34 @@ int mxfp4_section() {
                 if (!std::isfinite(got)) worst_bf16 = 1e9;
                 else worst_bf16 = std::max(worst_bf16, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
             }
-    std::printf("moe_mxfp8 MXFP4 weights: max_rel=%.3e, w4_bf16 max_rel=%.3e, a pair alone %s\n", worst, worst_bf16, same ? "the same bits" : "DIFFERS");
+    // Also verify fused relu2_clamp -> dst_bf16 epilogue against FP32 w4_bf16 + host relu2(clamp)
+    uint16_t* dout_bf16 = nullptr;
+    ck(cudaMalloc(&dout_bf16, (size_t) pairs * R * 2), "malloc dout_bf16");
+    ck(cudaMemset(dout_bf16, 0, (size_t) pairs * R * 2), "memset dout_bf16");
+    p.dst = nullptr;
+    p.dst_bf16 = dout_bf16;
+    p.relu2_clamp = 32.0f;
+    mx::run(p, nullptr);
+    ck(cudaDeviceSynchronize(), "w4_bf16 fused relu2");
+    std::vector<uint16_t> hbf((size_t) pairs * R);
+    ck(cudaMemcpy(hbf.data(), dout_bf16, hbf.size() * 2, cudaMemcpyDeviceToHost), "copy hbf");
+    double worst_fused = 0.0;
+    for (size_t i = 0; i < hbf.size(); ++i) {
+        const float x = hout[i];
+        const float t = x > 0.0f ? 32.0f * std::tanh(x / 32.0f) : 0.0f;
+        const float ref = t * t;
+        uint32_t got_u = (uint32_t) hbf[i] << 16;
+        float got_f;
+        std::memcpy(&got_f, &got_u, 4);
+        if (!std::isfinite(got_f)) worst_fused = 1e9;
+        else worst_fused = std::max(worst_fused, (double) std::abs(got_f - ref) / std::max(1.0, (double) std::abs(ref)));
+    }
+    std::printf("moe_mxfp8 MXFP4 weights: max_rel=%.3e, w4_bf16 max_rel=%.3e, w4_bf16_relu2 max_rel=%.3e, a pair alone %s\n",
+                worst, worst_bf16, worst_fused, same ? "the same bits" : "DIFFERS");
+    cudaFree(dout_bf16);
     cudaFree(dbx);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk}) cudaFree(q);
-    return worst < 2e-5 && worst_bf16 < 5e-3 && same ? 0 : 1;
+    return worst < 2e-5 && worst_bf16 < 5e-3 && worst_fused < 1e-2 && same ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down
