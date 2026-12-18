@@ -38,7 +38,7 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
     std::memcpy(hdr, raw_file.data() + at, sizeof hdr);
     at += sizeof hdr;
     const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
-    if ((int64_t) nl != n_layers || (int64_t) ne != n_expert) {
+    if (((int64_t) nl != n_layers && !((int64_t) nl + 1 == n_layers && (int64_t) ne == n_expert)) || (int64_t) ne != n_expert) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "read_expert_profile: %s is %ux%u but this model is %lldx%lld - it is a profile for a "
@@ -84,8 +84,12 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         seen[idx] = 1;
         parsed[(size_t) i] = {l, e};
     }
+    if ((int64_t) nl + 1 == n_layers && (int64_t) ne == n_expert) {
+        parsed.reserve(parsed.size() + (size_t) ne);
+        for (int32_t e = 0; e < (int32_t) ne; ++e) parsed.emplace_back((int32_t) nl, e);
+    }
     ranked = std::move(parsed);
-    slots = (int64_t) want;
+    slots = std::max<int64_t>((int64_t) want, (int64_t) ranked.size());
     (void) version;   // a future format bumps it; the layout check above is what protects this reader today
     return true;
 }

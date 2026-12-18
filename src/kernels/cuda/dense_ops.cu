@@ -134,6 +134,10 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) T; (void) HV; (void) K; (void) stream;
+    throw std::runtime_error("gdn_gating_proj requires sm_90+");
+#else
     if (T <= 0) return;
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
@@ -143,9 +147,14 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
     if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    (void) x; (void) w_ab; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) T; (void) HV; (void) K; (void) stream;
+    throw std::runtime_error("gdn_gating_proj requires sm_90+");
+#else
     if (T <= 0) return;
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
@@ -156,6 +165,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#endif
 }
 
 }  // namespace basalt::kernels

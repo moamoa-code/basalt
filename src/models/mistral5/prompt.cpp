@@ -84,7 +84,9 @@ uint64_t PromptPath::work_bytes(int rows) const {
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
-    sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
+    const size_t lat_act_b = std::max(prefill::mxfp8::act_bytes(R, LT), (size_t) R * LT * 2);
+    const size_t h_act_b = std::max(prefill::mxfp8::act_bytes(P, F), (size_t) P * F * 2);
+    sum += lat_act_b + h_act_b + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -102,7 +104,8 @@ bool PromptPath::alloc_all(std::string& err) {
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
     bounds_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     tok_ = (int32_t*) a((size_t) P * 4), dst_ = (int32_t*) a((size_t) P * 4), exp_ = (int32_t*) a((size_t) P * 4);
-    xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT)), xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
+    xq_lat_ = a(std::max(prefill::mxfp8::act_bytes(R, LT), (size_t) R * LT * 2));
+    xq_h_ = a(std::max(prefill::mxfp8::act_bytes(P, F), (size_t) P * F * 2));
     blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     h_ = (float*) a((size_t) P * F * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -269,7 +272,11 @@ void PromptPath::start(cudaStream_t st) {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    if (loaded_.insert({kTypeMxfp8, m.rows}).second) mmq::load(kTypeMxfp8, m.rows);
+    if (m.type == 30) {
+        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows, st);
+        return;
+    }
+    if (loaded_.insert({m.type, m.rows}).second) mmq::load(m.type, m.rows);
     if (bounds1_rows_ != rows) {
         int32_t* slot = bounds1_h_ + (size_t) (bounds1_slot_++ % kBoundsSlots) * 2;
         slot[0] = 0;
@@ -277,10 +284,10 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
         cudaMemcpyAsync(bounds1_, slot, 8, cudaMemcpyHostToDevice, st);
         bounds1_rows_ = rows;
     }
-    mmq::quantize(x, nullptr, xq_, kTypeMxfp8, m.K, m.K, rows, st);
+    mmq::quantize(x, nullptr, xq_, m.type, m.K, m.K, rows, st);
     mmq::Product p;
     p.w = m.w;
-    p.type = kTypeMxfp8;
+    p.type = m.type;
     p.w_rows = m.rows;
     p.w_cols = m.K;
     p.expert_bytes = 0;
@@ -314,9 +321,15 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, P = rows * k;
     bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
     prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    constexpr bool kUseBf16 = true;
+    bk::f32_to_bf16_bulk(lat, static_cast<uint16_t*>(xq_lat_), (int64_t) rows * LT, st);
+#else
+    constexpr bool kUseBf16 = false;
     prefill::mxfp8::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+#endif
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    prefill::mxfp8::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    prefill::mxfp8::Product up;
     up.blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     up.w_rows = F;
     up.w_cols = LT;
@@ -330,9 +343,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     up.dst = h_;
     up.ld_dst = F;
     up.w_mxfp4 = true;
+    up.act_bf16 = kUseBf16;
     prefill::mxfp8::run(up, st);
     relu2(h_, h_, (int64_t) P * F, g.clamp, st);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    bk::f32_to_bf16_bulk(h_, static_cast<uint16_t*>(xq_h_), (int64_t) P * F, st);
+#else
     prefill::mxfp8::quantize_tokens(h_, P, F, F, xq_h_, st);
+#endif
     prefill::mxfp8::Product dn = up;
     dn.blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     dn.w_rows = LT;
@@ -343,6 +361,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     dn.dst_ids = dst_;
     dn.dst = out;
     dn.ld_dst = LT;
+    dn.act_bf16 = kUseBf16;
     prefill::mxfp8::run(dn, st);
     if (staging_) {   // the buffer is free for the layer after the next
         cudaEventRecord(done_[l & 1], st);

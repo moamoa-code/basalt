@@ -99,6 +99,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    m_.experts()->issue_copies();
+    m_.experts()->end_window(1, stream_);
     ds_.pending = n;
     return {};
 }

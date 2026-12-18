@@ -51,8 +51,19 @@ __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
 
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    auto byte_f16 = [](uint32_t b) -> uint32_t {
+        const uint32_t sign = (b & 0x80u) << 8;
+        const uint32_t mag = b & 0x7fu;
+        if (mag == 0x7fu) return 0x7fffu;
+        if (mag < 8u) return sign | (__byte_perm(0x1e1c1800u, 0x23222120u, mag) << 8);
+        return sign | ((mag + 0x40u) << 7);
+    };
+    return byte_f16(w & 0xffu) | (byte_f16((w >> 8) & 0xffu) << 16);
+#else
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
     return *reinterpret_cast<const uint32_t*>(&h);
+#endif
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

@@ -145,9 +145,47 @@ int mxfp4_section() {
     std::vector<float> alone(R);
     ck(cudaMemcpy(alone.data(), dout + (size_t) hdst[hb[2]] * R, R * 4, cudaMemcpyDeviceToHost), "copy");
     const bool same = std::memcmp(alone.data(), hout.data() + (size_t) hdst[hb[2]] * R, R * 4) == 0;
-    std::printf("moe_mxfp8 MXFP4 weights: max_rel=%.3e, a pair alone %s\n", worst, same ? "the same bits" : "DIFFERS");
+    // Verify direct W4A16-BF16 path against BF16-rounded exact MXFP4 reference
+    std::vector<uint16_t> hbx((size_t) tokens * C);
+    for (size_t i = 0; i < hbx.size(); ++i) {
+        uint32_t bits; std::memcpy(&bits, &hx[i], 4);
+        uint16_t bf = (uint16_t) ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        hbx[i] = bf;
+        uint32_t rb = (uint32_t) bf << 16; std::memcpy(&hx[i], &rb, 4);
+    }
+    uint16_t* dbx; ck(cudaMalloc(&dbx, hbx.size() * 2), "malloc dbx");
+    ck(cudaMemcpy(dbx, hbx.data(), hbx.size() * 2, cudaMemcpyHostToDevice), "copy dbx");
+    ck(cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice), "copy hb");
+    ck(cudaMemcpy(dids, hids.data(), pairs * 4, cudaMemcpyHostToDevice), "copy hids");
+    ck(cudaMemcpy(ddst, hdst.data(), pairs * 4, cudaMemcpyHostToDevice), "copy hdst");
+    mx::plan_blocks(db, n, dblk, nullptr);
+    p.act = dbx; p.act_bf16 = true; p.blocks = mx::max_blocks(pairs, n);
+    ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset dout bf16");
+    mx::run(p, nullptr);
+    ck(cudaDeviceSynchronize(), "w4_bf16 product");
+    ck(cudaMemcpy(hout.data(), dout, hout.size() * 4, cudaMemcpyDeviceToHost), "copy w4_bf16");
+    double worst_bf16 = 0.0;
+    for (int j = 0; j < n; ++j)
+        for (int i = hb[j]; i < hb[j + 1]; ++i)
+            for (int r = 0; r < R; ++r) {
+                const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
+                double sum = 0.0;
+                for (int b = 0; b < C / 32; ++b) {
+                    double part = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
+                        part += (double) hx[(size_t) hids[i] * C + b * 32 + k] * e2m1_d(c);
+                    }
+                    sum += part * ue8m0_d(wb[b].e);
+                }
+                const double got = hout[(size_t) hdst[i] * R + r];
+                if (!std::isfinite(got)) worst_bf16 = 1e9;
+                else worst_bf16 = std::max(worst_bf16, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+            }
+    std::printf("moe_mxfp8 MXFP4 weights: max_rel=%.3e, w4_bf16 max_rel=%.3e, a pair alone %s\n", worst, worst_bf16, same ? "the same bits" : "DIFFERS");
+    cudaFree(dbx);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk}) cudaFree(q);
-    return worst < 2e-5 && same ? 0 : 1;
+    return worst < 2e-5 && worst_bf16 < 5e-3 && same ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down
@@ -182,6 +220,19 @@ void mxfp4_bench() {
         std::printf("mxfp4 %-4s 8192 tok x 10 of 512: %7.1f us (%5.1f TOP/s)\n", pr == &u ? "up" : "down", ms * 1e3,
                     2.0 * pairs * (double) L * F / (ms * 1e9));
     }
+    uint16_t *dbx_u, *dbh_u; cudaMalloc(&dbx_u, (size_t) rows * L * 2); cudaMalloc(&dbh_u, (size_t) pairs * F * 2);
+    cudaMemset(dbx_u, 0x3f, (size_t) rows * L * 2); cudaMemset(dbh_u, 0x3f, (size_t) pairs * F * 2);
+    u.act = dbx_u; u.act_bf16 = true; d.act = dbh_u; d.act_bf16 = true;
+    for (const mx::Product* pr : {&u, &d}) {
+        mx::run(*pr, nullptr);
+        cudaEventRecord(a);
+        for (int i = 0; i < 5; ++i) mx::run(*pr, nullptr);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms; cudaEventElapsedTime(&ms, a, b); ms /= 5.0f;
+        std::printf("w4bf16 %-3s 8192 tok x 10 of 512: %7.1f us (%5.1f TOP/s)\n", pr == &u ? "up" : "dn", ms * 1e3,
+                    2.0 * pairs * (double) L * F / (ms * 1e9));
+    }
+    cudaFree(dbx_u); cudaFree(dbh_u);
     for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
 }
 }  // namespace

@@ -9,7 +9,7 @@
 
 #include <cuda_runtime.h>
 
-#if defined(__CUDACC_VER_MAJOR__) && \
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000) && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
@@ -34,16 +34,41 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+__device__ __forceinline__ unsigned e4m3_byte_to_f16_bits(unsigned b) {
+    const unsigned sign = (b & 0x80u) << 8;
+    const unsigned mag = b & 0x7fu;
+    if (mag == 0x7fu) return 0x7fffu;
+    if (mag < 8u) return sign | (__byte_perm(0x1e1c1800u, 0x23222120u, mag) << 8);
+    return sign | ((mag + 0x40u) << 7);
+}
+__device__ __forceinline__ unsigned e4m3x2_to_f16x2_sw(unsigned x) {
+    return e4m3_byte_to_f16_bits(x & 0xffu) | (e4m3_byte_to_f16_bits((x >> 8) & 0xffu) << 16);
+}
+__device__ __forceinline__ unsigned e2m1x2_to_f16x2_sw(unsigned b) {
+    const unsigned hi = __byte_perm(0x3e3c3800u, 0x46444240u, ((b & 7u) << 4) | ((b & 0x70u) << 8));
+    return hi | ((b & 8u) << 12) | ((b & 0x80u) << 24);
+}
+#endif
+
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    return f16x2_bf16x2(e4m3x2_to_f16x2_sw(x));
+#else
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(e2m1x2_to_f16x2_sw((w >> (8 * i)) & 0xffu));
+#else
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +82,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -93,8 +119,13 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
 #else
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#pragma unroll
+    for (int i = 0; i < 4; ++i) asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(h[i]) : "r"(t[i]), "r"(sc), "r"(0x80008000u));
+#else
 #pragma unroll
     for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+#endif
 #endif
 }
 

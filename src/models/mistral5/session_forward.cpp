@@ -90,7 +90,20 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
+    if (m.type == 30) {
+        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows);
+        return;
+    }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.type == 8) {
+        const size_t col_bytes = (size_t) (m.K / 32) * 36;
+        for (int c = 0; c < rows; c += 8) {
+            const int n = std::min(8, rows - c);
+            bk::native_q8_0_mmvq(m.w, static_cast<const uint8_t*>(w.xq) + (size_t) c * col_bytes,
+                                 y + (size_t) c * m.rows, (int) m.K, (int) m.rows, n, stream_);
+        }
+        return;
+    }
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -178,11 +191,11 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
 }
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    mx8(w, mw.lat_down, x, rows, w.lat);
     if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -191,10 +204,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent, k = g_.n_used;
     if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    mx8(w, mw.lat_up, w.latn, rows, out);
 }
 
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).

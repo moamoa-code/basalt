@@ -2,6 +2,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -55,7 +56,12 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    constexpr int kAllCardFrom = 128;
+#else
+    constexpr int kAllCardFrom = 2 * kRows;
+#endif
+    return m_.experts()->off_card() ? kCopiedFrom : kAllCardFrom;
 }
 
 // A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece, or narrower when
@@ -74,7 +80,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
+        bool ok = false;
+        if (n > kRows) {
+            ok = chunk(r.tokens + t0, nullptr, n, at, err);
+            if (!ok && !m_.tier()->partial_lend()) {
+                basalt::log::warn("basalt mistral5", "prompt chunk fallback to windows: %s", err.c_str());
+                err.clear();
+                n = std::min(kRows, left);
+                ok = forward(r.tokens + t0, n, at, 0, nullptr, err);
+            }
+        } else {
+            ok = forward(r.tokens + t0, n, at, 0, nullptr, err);
+        }
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

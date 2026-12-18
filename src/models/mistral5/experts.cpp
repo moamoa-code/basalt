@@ -230,7 +230,7 @@ TierExperts::~TierExperts() = default;
 
 std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
     const Geometry& g = m.geo();
-    const int n_layers = (int) m.pack().experts.size();
+    const int n_layers = m.mtp() ? (int) m.pack().experts.size() : g.n_moe;
     if (g.n_used * kRows > kMoePairs || n_layers > 0xff + 1) {
         err = "mistral5: the experts off the card do not fit this geometry";
         return nullptr;
@@ -280,11 +280,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
-    p.learn_layers = g.n_moe;
+    p.learn_layers = p.n_layers;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
         if (p.all_on_card)
-            basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
+            basalt::log::info("basalt mistral5", "experts: all on the card (All-VRAM fast-path, doorbell standby)");
         else
             basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
                               tier.pool()->workers());

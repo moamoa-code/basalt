@@ -69,6 +69,7 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool act_bf16 = false;              ///< activations in row-major BF16 [act_rows][w_cols] (used with w_mxfp4 on < sm_100)
 };
 
 void run(const Product& p, void* stream);

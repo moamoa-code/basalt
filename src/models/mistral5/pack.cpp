@@ -15,20 +15,29 @@ constexpr int kTypeMxfp4 = 39;
 
 }  // namespace
 
-bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
+bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err, bool v5_pack) {
     blocks.clear();
     n_moe = 0;
+    int mixer = -1;
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         Block b;
         b.layer = (int) i;
         if (c == 'M' || c == '*') {
+            if (v5_pack) b.layer = ++mixer;
             b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
             if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
                 b.moe = n_moe++;
                 ++i;
             }
         } else if (c == '-') {
+            if (v5_pack) {
+                if (mixer < 0) {
+                    err = "layer pattern: leading '-' before mixer";
+                    return false;
+                }
+                b.layer = mixer;
+            }
             b.kind = Kind::Mlp;
         } else {
             err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
@@ -48,49 +57,91 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     const Json* kv = meta.get("gguf_kv");
+    const Json* geo_json = meta.get("geometry");
     const Json* tj = meta.get("tensors");
     if (!kv || !kv->is_object() || !tj || !tj->is_object()) {
         err = path + ": meta has no gguf_kv / tensors";
         return false;
     }
+    p.v5_pack = !kv->get("mistral5.layer_pattern") &&
+                (kv->get("mistral5.hybrid_layer_pattern") != nullptr ||
+                 (geo_json && geo_json->is_object() && geo_json->get("hybrid_layer_pattern") != nullptr));
     std::string missing;
-    auto k = [&](const std::string& s) {
+    auto k = [&](const std::string& s) -> const Json* {
         const Json* j = kv->get("mistral5." + s);
+        if (!j && p.v5_pack && geo_json && geo_json->is_object()) j = geo_json->get(s);
         if (!j && missing.empty()) missing = "mistral5." + s;
+        return j;
+    };
+    auto k_opt = [&](const std::string& s) -> const Json* {
+        const Json* j = kv->get("mistral5." + s);
+        if (!j && p.v5_pack && geo_json && geo_json->is_object()) j = geo_json->get(s);
         return j;
     };
     auto num = [&](const std::string& s) {
         const Json* j = k(s);
         return j && j->is_number() ? j->num() : 0.0;
     };
-    auto opt = [&](const std::string& s, double d) { return num_or(kv->get("mistral5." + s), d); };
+    auto opt = [&](const std::string& s, double d) { return num_or(k_opt(s), d); };
     Geometry& g = p.geo;
-    if (const Json* j = k("layer_pattern"); j && j->is_string()) g.pattern = j->s;
-    g.n_embd = (int) num("embedding_length");
-    g.n_ff = (int) num("feed_forward_length");
-    g.n_vocab = (int) num("vocab_size");
-    g.context_length = (int64_t) num("context_length");
-    g.rms_eps = (float) num("attention.layer_norm_rms_epsilon");
-    g.n_head = (int) num("attention.head_count");
-    g.head_dim = (int) num("attention.key_length");
-    g.idx_heads = (int) num("attention.indexer.head_count");
-    g.idx_dim = (int) num("attention.indexer.key_length");
-    g.top_k = (int) num("attention.indexer.top_k");
-    g.idx_eps = (float) num("attention.indexer.layer_norm_epsilon");
-    g.gdp.heads = (int) num("gdp.head_count");
-    g.gdp.n = (int) num("gdp.householder_count");
-    g.gdp.conv = (int) num("gdp.conv_kernel");
-    const int gk = (int) num("gdp.key_length"), gv = (int) num("gdp.value_length");
-    const int streams = (int) num("residual.stream_count");
-    g.max_forget = (float) num("residual.max_forget");
-    g.n_expert = (int) num("expert_count");
-    g.n_used = (int) num("expert_used_count");
-    g.n_ff_exp = (int) num("expert_feed_forward_length");
-    g.n_latent = (int) num("expert_latent_length");
-    g.routed_scale = (float) num("expert_weights_scale");
-    g.clamp = (float) num("activation_clamp");
-    g.mtp_layers = (int) opt("nextn_predict_layers", 0);
-    g.mtp_depth = (int) opt("nextn_depth", 0);
+    int gk = 0, gv = 0, streams = 0;
+    if (p.v5_pack) {
+        if (const Json* j = k("hybrid_layer_pattern"); j && j->is_string()) g.pattern = j->s;
+        g.n_embd = (int) num("embedding_length");
+        g.n_ff = (int) num("feed_forward_length");
+        g.n_vocab = (int) num("vocab_size");
+        g.context_length = (int64_t) num("context_length");
+        g.rms_eps = (float) num("attention.layer_norm_rms_epsilon");
+        g.n_head = (int) num("attention.head_count");
+        g.head_dim = (int) num("attention.key_length");
+        g.idx_heads = (int) num("dsa.head_count");
+        g.idx_dim = (int) num("dsa.head_dim");
+        g.top_k = (int) num("dsa.top_k");
+        g.idx_eps = (float) num("dsa.norm_eps");
+        g.gdp.heads = (int) num("gdp.qk_head_count");
+        g.gdp.n = (int) num("gdp.num_householder");
+        g.gdp.conv = (int) num("gdp.conv_kernel");
+        gk = (int) num("gdp.qk_head_dim");
+        gv = (int) num("gdp.v_head_dim");
+        streams = (int) num("wide_residual.count");
+        g.max_forget = (float) num("wide_residual.max_forget");
+        g.n_expert = (int) num("expert_count");
+        g.n_used = (int) num("expert_used_count");
+        g.n_ff_exp = (int) num("expert_feed_forward_length");
+        g.n_latent = (int) num("expert_latent_dim");
+        g.routed_scale = (float) num("expert_weight_scale");
+        g.clamp = (float) num("squared_relu_tanh_clamp_scale");
+        g.mtp_layers = (int) opt("nextn_predict_layers", 0);
+        g.mtp_depth = (int) opt("nextn_depth", g.mtp_layers > 0 ? 3 : 0);
+    } else {
+        if (const Json* j = k("layer_pattern"); j && j->is_string()) g.pattern = j->s;
+        g.n_embd = (int) num("embedding_length");
+        g.n_ff = (int) num("feed_forward_length");
+        g.n_vocab = (int) num("vocab_size");
+        g.context_length = (int64_t) num("context_length");
+        g.rms_eps = (float) num("attention.layer_norm_rms_epsilon");
+        g.n_head = (int) num("attention.head_count");
+        g.head_dim = (int) num("attention.key_length");
+        g.idx_heads = (int) num("attention.indexer.head_count");
+        g.idx_dim = (int) num("attention.indexer.key_length");
+        g.top_k = (int) num("attention.indexer.top_k");
+        g.idx_eps = (float) num("attention.indexer.layer_norm_epsilon");
+        g.gdp.heads = (int) num("gdp.head_count");
+        g.gdp.n = (int) num("gdp.householder_count");
+        g.gdp.conv = (int) num("gdp.conv_kernel");
+        gk = (int) num("gdp.key_length");
+        gv = (int) num("gdp.value_length");
+        streams = (int) num("residual.stream_count");
+        g.max_forget = (float) num("residual.max_forget");
+        g.n_expert = (int) num("expert_count");
+        g.n_used = (int) num("expert_used_count");
+        g.n_ff_exp = (int) num("expert_feed_forward_length");
+        g.n_latent = (int) num("expert_latent_length");
+        g.routed_scale = (float) num("expert_weights_scale");
+        g.clamp = (float) num("activation_clamp");
+        g.mtp_layers = (int) opt("nextn_predict_layers", 0);
+        g.mtp_depth = (int) opt("nextn_depth", 0);
+    }
     if (kv->get("mistral5.vision.block_count")) {
         g.vision = true;
         g.v_layers = (int) num("vision.block_count");
@@ -110,7 +161,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     int n_moe = 0;
-    if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
+    if (!parse_pattern(g.pattern, g.blocks, n_moe, err, p.v5_pack)) return false;
     g.n_moe = n_moe;
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
@@ -152,13 +203,50 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || gu != kTypeMxfp4 || dt != kTypeMxfp4) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
-        seen[(size_t) l] = true;
+        int dst_l = (int) l;
+        if (p.v5_pack) {
+            dst_l = -1;
+            for (const Block& b : g.blocks)
+                if (b.layer == l && b.moe >= 0) {
+                    dst_l = b.moe;
+                    break;
+                }
+        }
+        if (dst_l < 0 || dst_l >= n_layers || seen[(size_t) dst_l]) {
+            err = "experts.layout: bad layer " + std::to_string(l);
+            return false;
+        }
+        p.experts[(size_t) dst_l] = {(int) gu, (int) dt, off, by};
+        seen[(size_t) dst_l] = true;
+    }
+    if (p.v5_pack && g.mtp_layers > 0 && p.file.find("mtp/experts") && p.file.find("mtp/experts.layout")) {
+        const core::ModelFile::Section* exp_sec = p.file.find("experts");
+        const core::ModelFile::Section* mtp_sec = p.file.find("mtp/experts");
+        if (!exp_sec || !mtp_sec || mtp_sec->offset < exp_sec->offset) {
+            err = "mtp/experts section precedes experts section";
+            return false;
+        }
+        const uint64_t rel_base = mtp_sec->offset - exp_sec->offset;
+        p.experts_range.bytes = rel_base + mtp_sec->bytes;
+        std::vector<uint8_t> mtext;
+        if (!p.file.read("mtp/experts.layout", mtext, err)) return false;
+        std::istringstream min(std::string(mtext.begin(), mtext.end()));
+        while (std::getline(min, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ls(line);
+            long long l, gu, dt;
+            unsigned long long off, by;
+            if (!(ls >> l >> gu >> dt >> off >> by) || l != 0 || gu != kTypeMxfp4 || dt != kTypeMxfp4 || seen[(size_t) g.n_moe]) {
+                err = "mtp/experts.layout: bad line '" + line + "'";
+                return false;
+            }
+            p.experts[(size_t) g.n_moe] = {(int) gu, (int) dt, rel_base + off, by};
+            seen[(size_t) g.n_moe] = true;
+        }
     }
     for (int l = 0; l < n_layers; ++l)
         if (!seen[(size_t) l]) {

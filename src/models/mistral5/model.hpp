@@ -20,10 +20,11 @@ constexpr int64_t kDefaultContext = 32768;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// A dense weight matrix (type 46 MXFP8, 8 Q8_0, or 30 BF16) [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 46;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -48,7 +49,8 @@ struct GdpWeights {
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
+    Bf16 router;
+    Mx8 lat_down, lat_up;
     Mx8 sh_up, sh_down;
 };
 struct BlockWeights {
@@ -110,7 +112,14 @@ public:
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8_concat(const std::vector<std::string>& names, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
+                    std::string& err);
+    float* small_concat(const std::vector<std::string>& names, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
+    bool bf16_concat(const std::vector<std::string>& names, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
+                     std::string& err);
+    bool build_idx_kw(const std::string& wk_name, const std::string& weights_name, int64_t kw_rows, int64_t E, Bf16& m,
+                      std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);

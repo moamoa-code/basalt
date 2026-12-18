@@ -75,6 +75,7 @@ struct ExpertLayer {
 struct Pack {
     core::ModelFile file;
     Geometry geo;
+    bool v5_pack = false;                  ///< ncls-p v5 schema (Q8_0 dense, split tensors, hybrid_layer_pattern)
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
@@ -86,7 +87,7 @@ struct Pack {
 };
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
-bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);
+bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err, bool v5_pack = false);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.

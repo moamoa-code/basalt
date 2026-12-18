@@ -20,10 +20,14 @@ inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != kArch) return "architecture is '" + arch->s + "', this adapter requires '" + kArch + "'";
-    for (const char* k : {"block_count", "embedding_length", "attention.head_count", "expert_count", "expert_latent_length",
-                          "gdp.head_count"})
+    for (const char* k : {"block_count", "embedding_length", "attention.head_count", "expert_count"})
         if (key_u(g, k) == 0) return std::string("missing or zero ") + kArch + "." + k;
-    if (!g.get(std::string(kArch) + ".layer_pattern")) return std::string("missing ") + kArch + ".layer_pattern";
+    if (key_u(g, "expert_latent_length") == 0 && key_u(g, "expert_latent_dim") == 0)
+        return std::string("missing or zero ") + kArch + ".expert_latent_length";
+    if (key_u(g, "gdp.head_count") == 0 && key_u(g, "gdp.qk_head_count") == 0)
+        return std::string("missing or zero ") + kArch + ".gdp.head_count";
+    if (!g.get(std::string(kArch) + ".layer_pattern") && !g.get(std::string(kArch) + ".hybrid_layer_pattern"))
+        return std::string("missing ") + kArch + ".layer_pattern";
     return {};
 }
 

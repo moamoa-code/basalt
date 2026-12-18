@@ -2,6 +2,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -19,7 +20,11 @@ constexpr int kBT = kBlockTiles * kTileTokens;   // 128 tokens per CTA
 constexpr int kBR = 128;                         // 128 weight rows per CTA (64 gate + 64 up for SWIGLU)
 constexpr int kBK = 128;                         // 128 K per stage (= 1 block_mxfp8 = 4 x k32 MMA)
 constexpr int kThreads = 256;                    // 8 warps: 2 (tokens) x 4 (weight rows)
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 80
+constexpr int kNS = 3;                           // triple-buffered cp.async stages (sm_80 164 KiB SMEM)
+#else
 constexpr int kNS = 2;                           // double-buffered cp.async stages
+#endif
 constexpr int kBlockBytes = 132;                 // sizeof(block_mxfp8): 4 UE8M0 + 128 E4M3
 constexpr int kBRowStride = 144;                 // 16B-aligned staging per weight row (covers pad <= 12 + 132)
 constexpr int kACodeBytes = kBT * kBK;           // 16384 B
@@ -60,6 +65,47 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+__device__ __forceinline__ unsigned e4m3x2_h2_mx8(unsigned w) {
+#if __CUDA_ARCH__ < 890
+    auto byte_f16 = [](unsigned b) -> unsigned {
+        const unsigned sign = (b & 0x80u) << 8;
+        const unsigned mag = b & 0x7fu;
+        if (mag == 0x7fu) return 0x7fffu;
+        if (mag < 8u) return sign | (__byte_perm(0x1e1c1800u, 0x23222120u, mag) << 8);
+        return sign | ((mag + 0x40u) << 7);
+    };
+    return byte_f16(w & 0xffu) | (byte_f16((w >> 8) & 0xffu) << 16);
+#else
+    unsigned f;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"((unsigned short) (w & 0xffffu)));
+    return f;
+#endif
+}
+__device__ __forceinline__ void mma_f16_mx8(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                            unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float ue8m0_f_mx8(unsigned u) {
+    u &= 255u;
+    if (u == 255u) u = 0u;
+    return u ? __uint_as_float(u << 23) : __uint_as_float(0x00400000u);
+}
+__device__ __forceinline__ void mma_mxfp8_ada_f16(
+    float* c, const unsigned* ah0, const unsigned* ah1,
+    unsigned bh0, unsigned bh1, unsigned bh2, unsigned bh3,
+    float sa0, float sa1, float sb0, float sb1) {
+    float p[4] = {0.f, 0.f, 0.f, 0.f};
+    mma_f16_mx8(p, ah0[0], ah0[1], ah0[2], ah0[3], bh0, bh1);
+    mma_f16_mx8(p, ah1[0], ah1[1], ah1[2], ah1[3], bh2, bh3);
+    c[0] = fmaf(p[0], sa0 * sb0, c[0]);
+    c[1] = fmaf(p[1], sa0 * sb1, c[1]);
+    c[2] = fmaf(p[2], sa1 * sb0, c[2]);
+    c[3] = fmaf(p[3], sa1 * sb1, c[3]);
+}
+#else
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
@@ -71,6 +117,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
+#endif
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
@@ -316,7 +363,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     const int group = lane >> 2, tig = lane & 3;
     const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
     const int a_col = ((lane >> 4) & 1) * 16;
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000)
     const int sfa_row = ((lane & 1) << 3) | group;
+#endif
 
     unsigned b_base_mod16[4];
 #pragma unroll
@@ -328,34 +377,46 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
     float acc[4][4][4] = {};
 
-    if (0 < nkt)
-        load_stage<GATHER, SWIGLU, W4>(0, 0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
-                                   w_src, row_bytes, rb, a.half);
-    cp_commit();
+#pragma unroll
+    for (int s = 0; s < kNS - 1; ++s) {
+        if (s < nkt)
+            load_stage<GATHER, SWIGLU, W4>(s, s, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+                                           w_src, row_bytes, rb, a.half);
+        cp_commit();
+    }
 
     for (int kt = 0; kt < nkt; ++kt) {
-        if (kt + 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4>((kt + 1) & 1, kt + 1, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes,
-                                       a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+        const int next_kt = kt + (kNS - 1);
+        if (next_kt < nkt)
+            load_stage<GATHER, SWIGLU, W4>(next_kt % kNS, next_kt, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes,
+                                           a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
-        cp_wait<1>();
+        cp_wait<kNS - 1>();
         __syncthreads();
+        const int st = kt % kNS;
         if constexpr (W4) {
-            widen_stage(smem + kNS * kAStage + (kt & 1) * kB4Stage, smem + kNS * (kAStage + kB4Stage));
+            widen_stage(smem + kNS * kAStage + st * kB4Stage, smem + kNS * (kAStage + kB4Stage));
             __syncthreads();
         }
 
         if (live) {
-            const int st = kt & 1;
             const uint8_t* as = smem + st * kAStage;
             const uint8_t* bs = W4 ? smem + kNS * (kAStage + kB4Stage) : smem + kNS * kAStage + st * kBStage;
             const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kACodeBytes);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+            unsigned sa_w[4][2], sb_w[4][2];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                sa_w[mt][0] = asc[warp_m * 64 + mt * 16 + group];
+                sa_w[mt][1] = asc[warp_m * 64 + mt * 16 + group + 8];
+            }
+#else
             unsigned sfa[4];
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) sfa[mt] = asc[warp_m * 64 + mt * 16 + sfa_row];
-
             unsigned sfb[4];
+#endif
             const uint8_t* bp[4];
             const unsigned kt_pad = W4 ? 0u : (unsigned) (kt * kBlockBytes);
 #pragma unroll
@@ -364,11 +425,59 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
                 const uint8_t* p = bs + sr * kBRowStride + pad;
                 bp[r] = p + 4;
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000)
                 unsigned v = *reinterpret_cast<const uint32_t*>(p);
                 sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
+#endif
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const int sr = b_tile_row<SWIGLU>(warp_n, r) + 2 * tig + cc;
+                    const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes + (size_t) kt * kBlockBytes;
+                    const int pad = W4 ? 0 : (int) (reinterpret_cast<uintptr_t>(src) & 15u);
+                    sb_w[r][cc] = *reinterpret_cast<const uint32_t*>(bs + sr * kBRowStride + pad);
+                }
+#endif
 
             auto step = [&]<int KS>() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+                unsigned bh[4][4];
+                float sb0[4], sb1[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint8_t* q = bp[r] + KS * 32;
+                    const unsigned b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                    const unsigned b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                    sb0[r] = ue8m0_f_mx8(sb_w[r][0] >> (8 * KS));
+                    sb1[r] = ue8m0_f_mx8(sb_w[r][1] >> (8 * KS));
+                    bh[r][0] = e4m3x2_h2_mx8(b0);
+                    bh[r][1] = e4m3x2_h2_mx8(b0 >> 16);
+                    bh[r][2] = e4m3x2_h2_mx8(b1);
+                    bh[r][3] = e4m3x2_h2_mx8(b1 >> 16);
+                }
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    unsigned af0, af1, af2, af3;
+                    ldsm4(af0, af1, af2, af3,
+                          smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
+                    const unsigned ah0[4] = {
+                        e4m3x2_h2_mx8(af0), e4m3x2_h2_mx8(af1),
+                        e4m3x2_h2_mx8(af0 >> 16), e4m3x2_h2_mx8(af1 >> 16)
+                    };
+                    const unsigned ah1[4] = {
+                        e4m3x2_h2_mx8(af2), e4m3x2_h2_mx8(af3),
+                        e4m3x2_h2_mx8(af2 >> 16), e4m3x2_h2_mx8(af3 >> 16)
+                    };
+                    const float sa0 = ue8m0_f_mx8(sa_w[mt][0] >> (8 * KS));
+                    const float sa1 = ue8m0_f_mx8(sa_w[mt][1] >> (8 * KS));
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        mma_mxfp8_ada_f16(acc[mt][r], ah0, ah1, bh[r][0], bh[r][1], bh[r][2], bh[r][3], sa0, sa1, sb0[r], sb1[r]);
+                }
+#else
                 unsigned af[4][4];
 #pragma unroll
                 for (int mt = 0; mt < 4; ++mt)
@@ -382,6 +491,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
+#endif
             };
             step.template operator()<0>();
             step.template operator()<1>();
@@ -447,6 +557,188 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     else
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
                 }
+            }
+        }
+    }
+}
+
+
+// ---- Ampere (< sm_100) direct W4A16-BF16 kernel: MXFP4 weights -> BF16 (bit-exact) x BF16 activations ------------
+__device__ __forceinline__ void mma_bf16_w4(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                            unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+constexpr int kBK_Bf16 = 64;                              // 2 MXFP4 blocks per K stage
+constexpr int kNS_Bf16 = 2;                               // 2-stage cp.async pipeline (60.25 KiB SMEM -> 2 CTAs/SM on sm_80)
+constexpr int kABf16Stage = kBT * (kBK_Bf16 * 2);         // 16384 B
+constexpr int kB4Bf16Stride = 48;                         // covers pad <= 14 + 34 B (3 x cp_async16)
+constexpr int kB4Bf16Stage = kBR * kB4Bf16Stride;         // 6144 B
+constexpr int kBBf16Stage = kBR * (kBK_Bf16 * 2);         // 16384 B
+constexpr int kSmemBytesBf16 = kNS_Bf16 * (kABf16Stage + kB4Bf16Stage) + kBBf16Stage + 128 * kNS_Bf16;   // 61696 B
+
+__device__ __forceinline__ int swa_bf16(int rr, int lb) { return rr * (kBK_Bf16 * 2) + (lb ^ ((rr & 7) << 4)); }
+
+__device__ __forceinline__ void widen_stage_bf16(const uint8_t* raw, const uint8_t* pads, uint8_t* out) {
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const int i = (int) threadIdx.x;   // 256 threads = 128 rows x 2 MXFP4 blocks
+    const int row = i >> 1, b = i & 1;
+    const uint8_t* rp = raw + row * kB4Bf16Stride + (int) pads[row] + b * kB4Block;
+    const unsigned u = rp[0];
+    const float s = (u == 255u) ? 0.0f : (u ? __uint_as_float(u << 23) : __uint_as_float(0x00400000u));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint8_t q0 = rp[1 + 4 * k], q1 = rp[2 + 4 * k], q2 = rp[3 + 4 * k], q3 = rp[4 + 4 * k];
+        const __nv_bfloat162 lo0 = __floats2bfloat162_rn(s * kE2M1[q0 & 15u], s * kE2M1[q1 & 15u]);
+        const __nv_bfloat162 lo1 = __floats2bfloat162_rn(s * kE2M1[q2 & 15u], s * kE2M1[q3 & 15u]);
+        *reinterpret_cast<uint2*>(out + swa_bf16(row, b * 64 + 8 * k)) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&lo0), *reinterpret_cast<const unsigned*>(&lo1));
+        const __nv_bfloat162 hi0 = __floats2bfloat162_rn(s * kE2M1[q0 >> 4], s * kE2M1[q1 >> 4]);
+        const __nv_bfloat162 hi1 = __floats2bfloat162_rn(s * kE2M1[q2 >> 4], s * kE2M1[q3 >> 4]);
+        *reinterpret_cast<uint2*>(out + swa_bf16(row, b * 64 + 32 + 8 * k)) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&hi0), *reinterpret_cast<const unsigned*>(&hi1));
+    }
+}
+
+template <bool GATHER>
+__device__ __forceinline__ void load_stage_bf16(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
+                                                int brow0, int cnt, int first, const uint16_t* a_bf16, int w_cols,
+                                                const uint8_t* w_src, size_t row_bytes, int rb) {
+    uint8_t* as = smem + stage * kABf16Stage;
+    uint8_t* bs = smem + kNS_Bf16 * kABf16Stage + stage * kB4Bf16Stage;
+    uint8_t* pads = smem + kNS_Bf16 * (kABf16Stage + kB4Bf16Stage) + kBBf16Stage + stage * 128;
+    const int n_rows = ntiles * kTileTokens;
+    for (int i = (int) threadIdx.x; i < n_rows * 8; i += kThreads) {
+        const int r = i >> 3, q = i & 7;
+        const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
+        cp_async16(as + swa_bf16(r, q << 4), a_bf16 + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK_Bf16 + (q << 3));
+    }
+    for (int i = (int) threadIdx.x; i < kBR * 3; i += kThreads) {
+        const int row = i / 3, part = i - row * 3;
+        const uint8_t* src = w_src + (size_t) (rb * kBR + row) * row_bytes + (size_t) kt * (2 * kB4Block);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+        if (part == 0) pads[row] = (uint8_t) (addr & 15u);
+        const uint8_t* src_al = reinterpret_cast<const uint8_t*>(addr & ~(uintptr_t) 15u);
+        cp_async16(bs + row * kB4Bf16Stride + part * 16, src_al + part * 16);
+    }
+}
+
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 80
+constexpr int kMinBlocksBf16 = 2;
+#else
+constexpr int kMinBlocksBf16 = 1;
+#endif
+
+template <bool GATHER>
+__global__ __launch_bounds__(kThreads, kMinBlocksBf16) void gemm_w4_bf16_kernel(const GemmArgs a) {
+    extern __shared__ __align__(1024) uint8_t smem[];
+    __shared__ int32_t tok_s[kBT];
+
+    const int y = blockIdx.y;
+    if (y >= a.blk_off[a.n]) return;
+    int lo = 0, hi = a.n;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+    }
+    const int j = lo;
+    const int tp = y - a.blk_off[lo];
+    const int rb = blockIdx.x;
+    const int cnt = a.bounds[j + 1] - a.bounds[j];
+    const int first = tp * kBT;
+    if (first >= cnt) return;
+    const int ntiles = min(kBlockTiles, (cnt - first + kTileTokens - 1) / kTileTokens);
+    const int nkt = a.w_cols / kBK_Bf16;
+    const size_t row_bytes = (size_t) (a.w_cols / 32) * kB4Block;
+    const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
+    const uint16_t* a_bf16 = reinterpret_cast<const uint16_t*>(a.a_codes);
+    const int brow0 = a.bounds[j] + first;
+
+    if constexpr (GATHER) {
+        if ((int) threadIdx.x < ntiles * kTileTokens)
+            tok_s[threadIdx.x] = a.ids[brow0 + (first + (int) threadIdx.x < cnt ? (int) threadIdx.x : 0)];
+        __syncthreads();
+    }
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const bool live = warp_m < ntiles;
+    const int group = lane >> 2, tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_col = ((lane >> 4) & 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) & 1) * 8;
+    const int b_col = ((lane >> 3) & 1) * 16;
+
+    float acc[4][4][4] = {};
+
+    if (0 < nkt)
+        load_stage_bf16<GATHER>(0, 0, smem, tok_s, ntiles, brow0, cnt, first, a_bf16, a.w_cols, w_src, row_bytes, rb);
+    cp_commit();
+
+    for (int kt = 0; kt < nkt; ++kt) {
+        if (kt + 1 < nkt)
+            load_stage_bf16<GATHER>((kt + 1) & 1, kt + 1, smem, tok_s, ntiles, brow0, cnt, first, a_bf16, a.w_cols, w_src,
+                                    row_bytes, rb);
+        cp_commit();
+        cp_wait<1>();
+        __syncthreads();
+
+        uint8_t* b_out = smem + kNS_Bf16 * (kABf16Stage + kB4Bf16Stage);
+        const int st = kt & 1;
+        const uint8_t* bs = smem + kNS_Bf16 * kABf16Stage + st * kB4Bf16Stage;
+        const uint8_t* pads = b_out + kBBf16Stage + st * 128;
+        widen_stage_bf16(bs, pads, b_out);
+        __syncthreads();
+
+        if (live) {
+            const uint8_t* as = smem + st * kABf16Stage;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                unsigned af[4][4];
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt)
+                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                          smem_addr(as + swa_bf16(warp_m * 64 + mt * 16 + a_row, ks * 32 + a_col)));
+                unsigned b00, b01, b10, b11, b20, b21, b30, b31;
+                ldsm4(b00, b01, b10, b11, smem_addr(b_out + swa_bf16(warp_n * 32 + b_row, ks * 32 + b_col)));
+                ldsm4(b20, b21, b30, b31, smem_addr(b_out + swa_bf16(warp_n * 32 + 16 + b_row, ks * 32 + b_col)));
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    mma_bf16_w4(acc[mt][0], af[mt][0], af[mt][1], af[mt][2], af[mt][3], b00, b01);
+                    mma_bf16_w4(acc[mt][1], af[mt][0], af[mt][1], af[mt][2], af[mt][3], b10, b11);
+                    mma_bf16_w4(acc[mt][2], af[mt][0], af[mt][1], af[mt][2], af[mt][3], b20, b21);
+                    mma_bf16_w4(acc[mt][3], af[mt][0], af[mt][1], af[mt][2], af[mt][3], b30, b31);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    cp_wait<0>();
+
+    if (!live) return;
+    const int base_m = warp_m * 64 + group;
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int lr = base_m + mt * 16 + h * 8;
+            if (first + lr >= cnt) continue;
+            const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int col = rb * kBR + warp_n * 32 + r * 8 + 2 * tig;
+                const float v0 = acc[mt][r][2 * h], v1 = acc[mt][r][2 * h + 1];
+                if (a.dst_f16)
+                    *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
+                else
+                    *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
             }
         }
     }
@@ -584,6 +876,10 @@ void run(const Product& p, void* stream) {
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_w4_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytesBf16) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_w4_bf16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytesBf16) !=
                 cudaSuccess) {
             basalt::log::error("basalt", "prefill mxfp8: shared-memory opt-in failed");
             std::exit(1);
@@ -617,8 +913,13 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);
         }
-        if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
-        else       gemm_kernel<false, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.act_bf16) {
+            if (p.ids) gemm_w4_bf16_kernel<true><<<grid, kThreads, kSmemBytesBf16, s>>>(a);
+            else       gemm_w4_bf16_kernel<false><<<grid, kThreads, kSmemBytesBf16, s>>>(a);
+        } else {
+            if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+            else       gemm_kernel<false, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        }
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
