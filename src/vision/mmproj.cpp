@@ -103,6 +103,7 @@ void Mmproj::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    deq_bufs_.clear();
 }
 
 Mmproj::~Mmproj() { release(); }
@@ -265,6 +266,68 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.name = t.name;
         r.type = t.type;
         r.ne = t.ne;
+        if (t.type == 8 || (t.type == 1 && projector_ == "hy_v4_flash")) {   // Q8_0 or F16 -> BF16 (type 30) for hy_v4_flash CudaEncoder
+            uint64_t elems = 1;
+            for (int64_t d : r.ne) {
+                if (d <= 0 || (uint64_t) d > UINT64_MAX / elems) return fail("tensor " + t.name + " has invalid dimensions");
+                elems *= (uint64_t) d;
+            }
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
+                const uint32_t e = (h >> 10) & 0x1fu;
+                const uint32_t m = h & 0x3ffu;
+                uint32_t f;
+                if (e == 0) {
+                    if (m == 0) f = s;
+                    else {
+                        int sh = 0; uint32_t mm = m;
+                        while ((mm & 0x400u) == 0) { mm <<= 1; ++sh; }
+                        mm &= 0x3ffu;
+                        f = s | ((uint32_t) (113 - sh) << 23) | (mm << 13);
+                    }
+                } else if (e == 31) {
+                    f = s | 0x7f800000u | (m << 13);
+                } else {
+                    f = s | ((e + 112u) << 23) | (m << 13);
+                }
+                float out; std::memcpy(&out, &f, 4); return out;
+            };
+            auto f32_to_bf16 = [](float x) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &x, 4);
+                if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0) return (uint16_t) ((u >> 16) | 0x0040u);
+                return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            };
+            std::vector<uint8_t> buf((size_t) (elems * 2));
+            uint16_t* dst = reinterpret_cast<uint16_t*>(buf.data());
+            if (t.type == 8) {
+                if ((elems & 31u) != 0) return fail("tensor " + t.name + " Q8_0 size is not a multiple of 32");
+                const uint64_t nb = elems / 32;
+                if (nb > avail / 34) return fail("tensor " + t.name + " runs past the end of the file");
+                const size_t src_bytes = (size_t) (nb * 34);
+                if (t.off > avail || (uint64_t) src_bytes > avail - t.off)
+                    return fail("tensor " + t.name + " runs past the end of the file");
+                const uint8_t* src = base + data0 + (size_t) t.off;
+                for (uint64_t b = 0; b < nb; ++b) {
+                    uint16_t dh; std::memcpy(&dh, src + b * 34, 2);
+                    const float d = f16_to_f32(dh);
+                    const int8_t* qs = reinterpret_cast<const int8_t*>(src + b * 34 + 2);
+                    for (int j = 0; j < 32; ++j) dst[b * 32 + j] = f32_to_bf16((float) qs[j] * d);
+                }
+            } else {
+                if (elems > avail / 2) return fail("tensor " + t.name + " runs past the end of the file");
+                const size_t src_bytes = (size_t) (elems * 2);
+                if (t.off > avail || (uint64_t) src_bytes > avail - t.off)
+                    return fail("tensor " + t.name + " runs past the end of the file");
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(base + data0 + (size_t) t.off);
+                for (uint64_t i = 0; i < elems; ++i) dst[i] = f32_to_bf16(f16_to_f32(src[i]));
+            }
+            r.type = 30;
+            r.bytes = buf.size();
+            r.data = buf.data();
+            deq_bufs_.push_back(std::move(buf));
+            tensors_[t.name] = std::move(r);
+            continue;
+        }
         const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
         if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
         uint64_t elems = 1;

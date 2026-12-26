@@ -24,14 +24,21 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+  if(NOT _base MATCHES "^(80|86|89|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability (80, 86, 89, 120, or 121)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
-# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# the architecture of the targets that use block-scaled / arch-specific tensor-core instructions
+if(BASALT_CUDA_CC LESS 100)
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+else()
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+if(BASALT_CUDA_CC LESS 90)
+  add_compile_definitions($<$<COMPILE_LANGUAGE:CUDA>:BASALT_ARCH_BELOW_SM90=1>)
+endif()
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
 if(BASALT_ARM64 AND WIN32 AND NOT CUDAToolkit_LIBRARY_DIR AND CMAKE_CUDA_COMPILER)

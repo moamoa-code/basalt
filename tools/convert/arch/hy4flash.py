@@ -116,7 +116,7 @@ class Hy4Flash(Arch):
             raise ConvertError(f"{len(sizes)} Engram heads for {len(kv[P + 'ple.layers'])} layers of {n_head}")
         if [int(x) for x in kv[P + "ple.layers"]] != ENGRAM_LAYERS:
             raise ConvertError(f"the Engram layers are {kv[P + 'ple.layers']}, expected {ENGRAM_LAYERS}")
-        if self.needs_nextn and not self.mtp_layers(kv):
+        if self.needs_nextn and not self.mtp_layers(kv) and self.family_name("", kv) != "Hy4.1-flash":
             raise ConvertError("the GGUF has no next-n block")
 
     def meta_extra(self, kv, tensors, own):

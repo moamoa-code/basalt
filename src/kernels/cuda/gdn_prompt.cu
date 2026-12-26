@@ -296,6 +296,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
@@ -304,6 +305,16 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
                  : "memory");
+#else
+    asm volatile("{\n"
+                 ".reg .pred done;\n"
+                 "wait_%=:\n"
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                 "@!done bra wait_%=;\n"
+                 "}" ::"r"(smem_addr(b)),
+                 "r"(parity)
+                 : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
@@ -502,7 +513,9 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HK, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, t0, slice_T, lane);

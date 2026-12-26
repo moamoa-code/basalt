@@ -1,3 +1,24 @@
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+#include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/log.hpp"
+#include <cstdlib>
+
+namespace basalt::kernels {
+namespace {
+[[noreturn]] void fp8_a8_unavail(const char* fn) {
+    basalt::log::error("basalt", "%s: FP8 TMA W8A8 requires compute capability >= 9.0", fn);
+    std::abort();
+}
+}  // namespace
+
+void fp8_a8_quantize_bf16(const std::uint16_t*, int, int, std::uint8_t*, float*, void*) { fp8_a8_unavail("fp8_a8_quantize_bf16"); }
+void fp8_a8_quantize_f32(const float*, int, int, std::uint8_t*, float*, void*) { fp8_a8_unavail("fp8_a8_quantize_f32"); }
+void fp8_a8_gemm_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) { fp8_a8_unavail("fp8_a8_gemm_bf16"); }
+void fp8_a8_gemm_f32(const Fp8A8Gemm&, float*, void*) { fp8_a8_unavail("fp8_a8_gemm_f32"); }
+void fp8_a8_swiglu_bf16(const Fp8A8Gemm&, std::uint16_t*, void*) { fp8_a8_unavail("fp8_a8_swiglu_bf16"); }
+void fp8_a8_shared_down_f32(const Fp8A8Gemm&, const float*, const float*, float*, void*) { fp8_a8_unavail("fp8_a8_shared_down_f32"); }
+}  // namespace basalt::kernels
+#else
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
 #include "basalt/log.hpp"
@@ -231,3 +252,5 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 }
 
 }  // namespace basalt::kernels
+
+#endif  // !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)

@@ -347,7 +347,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         for (size_t b0 = 0; b0 < vram_used.size();) {
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
-            while (b0 + (size_t) nb < vram_used.size() && nb < kStageExperts) {
+            while (b0 + (size_t) nb < vram_used.size() && nb < kZeroCopyExperts) {
                 const int64_t c = by_count(vram_used[b0 + (size_t) nb]);
                 if (nb > 0 && rows + c > kZeroCopyRows) break;
                 rows += c;

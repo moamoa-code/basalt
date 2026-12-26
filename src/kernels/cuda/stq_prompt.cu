@@ -28,7 +28,11 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 120
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
+#else
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#endif
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 

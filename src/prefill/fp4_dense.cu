@@ -31,6 +31,22 @@
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp4_dense {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+size_t act_bytes(int64_t, int64_t) { return 0; }
+void quantize(const float*, int64_t, int64_t, int64_t, void*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void quantize_static(const float*, int64_t, int64_t, int64_t, const float*, void*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void rms_norm_quantize_static(const float*, const float*, float, int64_t, int64_t, const float*, void*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void quantize_amax(const uint16_t*, const float*, int64_t, int64_t, int64_t, void*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void rms_norm_quantize(const float*, const float*, float, int64_t, int64_t, void*, float*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void rms_norm_quantize(const uint16_t*, const float*, float, int64_t, int64_t, void*, float*, uint16_t*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void product(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, float*, int64_t, bool, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void product_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void product_add_bf16(const void*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void swiglu(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, uint16_t*, int64_t, void*, float*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void swiglu_f32(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, float*, int64_t, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+void swiglu_quantize_static(const void*, const void*, const float*, const float*, int64_t, int64_t, const void*, const float*, int64_t, const float*, void*, float*, void*) { basalt::log::error("basalt", "fp4_dense requires sm_100+"); std::exit(1); }
+}  // namespace basalt::prefill::fp4_dense
+#else
 namespace {
 
 constexpr int kBT = 256;                  // tokens per packed scale tile and full block
@@ -967,3 +983,5 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
 }
 
 }  // namespace basalt::prefill::fp4_dense
+
+#endif

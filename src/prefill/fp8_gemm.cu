@@ -1,3 +1,32 @@
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+#include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/log.hpp"
+#include <cstdlib>
+
+namespace basalt::prefill::fp8 {
+namespace {
+[[noreturn]] void fp8_prefill_unavail(const char* fn) {
+    basalt::log::error("basalt", "%s: prefill FP8 TMA W8A8 requires compute capability >= 9.0", fn);
+    std::abort();
+}
+inline size_t stub_scale_off(int64_t rows, int64_t cols) {
+    return (((size_t) rows * (size_t) cols) + 15u) & ~(size_t) 15u;
+}
+}  // namespace
+
+size_t act_bytes(int64_t rows, int64_t cols) {
+    return stub_scale_off(rows, cols) + ((((size_t) rows * sizeof(float)) + 15u) & ~(size_t) 15u);
+}
+float* act_scales(void* act, int64_t rows, int64_t cols) {
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(act) + stub_scale_off(rows, cols));
+}
+void quantize(const float*, int64_t, int64_t, int64_t, void*, void*) { fp8_prefill_unavail("quantize"); }
+void rms_norm_quantize(const float*, const float*, float, int64_t, int64_t, void*, float*, void*) { fp8_prefill_unavail("rms_norm_quantize"); }
+void rms_norm_quantize(const uint16_t*, const float*, float, int64_t, int64_t, void*, uint16_t*, void*) { fp8_prefill_unavail("rms_norm_quantize"); }
+void gemm(const uint8_t*, int64_t, int64_t, const float*, const void*, int64_t, void*, int64_t, Epilogue, void*) { fp8_prefill_unavail("gemm"); }
+void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { fp8_prefill_unavail("gemm_segmented"); }
+}  // namespace basalt::prefill::fp8
+#else
 // src/prefill/fp8_gemm.cu - see include/basalt/prefill/fp8_gemm.hpp.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 // The product follows Infernix's fp8_a8_tma_mma_kernel (src/ops/linear/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh,
@@ -563,3 +592,5 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
 }
 
 }  // namespace basalt::prefill::fp8
+
+#endif  // !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)

@@ -768,7 +768,7 @@ void test_store_bf16(std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 8) {
         std::printf("SKIP: requires Blackwell (sm_120+)\n");
         return 77;
     }

@@ -62,6 +62,27 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    auto e2m1_to_f16 = [](uint32_t c) -> uint32_t {
+        const uint32_t sign = (c & 8u) << 12;
+        const uint32_t m = c & 7u;
+        // 0:0, 1:0.5(0x3800), 2:1.0(0x3c00), 3:1.5(0x3e00), 4:2.0(0x4000), 5:3.0(0x4200), 6:4.0(0x4400), 7:6.0(0x4600)
+        static constexpr uint32_t kLut[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+        return sign | kLut[m];
+    };
+    const __half2 hs = *reinterpret_cast<const __half2*>(&sc2);
+    auto pair = [&](uint32_t b) -> uint32_t {
+        const uint32_t lo = e2m1_to_f16(b & 0xfu);
+        const uint32_t hi = e2m1_to_f16((b >> 4) & 0xfu);
+        const uint32_t pk = lo | (hi << 16);
+        const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&pk), hs);
+        return *reinterpret_cast<const uint32_t*>(&r);
+    };
+    out.x = pair(codes & 0xffu);
+    out.y = pair((codes >> 8) & 0xffu);
+    out.z = pair((codes >> 16) & 0xffu);
+    out.w = pair((codes >> 24) & 0xffu);
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -77,6 +98,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#endif
     return out;
 }
 

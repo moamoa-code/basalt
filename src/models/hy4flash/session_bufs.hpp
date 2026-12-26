@@ -19,10 +19,11 @@ namespace session_bufs_detail {
 
 constexpr int kRowWidth = 576;                 // a cache row: 512 latent values and 64 rotated
 constexpr int kAttRows = 2048;                 // rows of one attention step inside a chunk (the rings are sized for it)
-constexpr int kStageExperts = 16;              // experts of one prompt launch (a blob each in staging, or pointer array on VRAM)
-constexpr int kZeroCopyRows = 6144;            // row cap per zero-copy launch so xq1_/xq2_ (~11 MB) stay L2-resident across MMQ tiles
+constexpr int kStageExperts = 32;              // experts per staged prompt launch (ring / RAM spill)
+constexpr int kZeroCopyExperts = 128;          // experts per zero-copy All-VRAM launch (cuts launch overhead 4x)
+constexpr int kZeroCopyRows = 16384;           // row cap per zero-copy launch (fits CMP 170HX 40 MB L2 cache)
 constexpr int kMmqTile = 128;                  // the widest column tile of an MMQ product
-constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of one prompt launch
+constexpr int kLaunchRows = 16384;             // matches kZeroCopyRows: saves ~340 MiB VRAM so R=8192 fits at 244K
 constexpr int kFp4MinRows = 256;                // shortest prompt chunk routed to 2-term FP4 MoE
 constexpr int kSwaStep = 256;                  // a ring's rows written, then read, at a time: a prompt step's in pieces (the rings' room)
 constexpr int kRawRing = kSwaStep + 16;        // the indexer's rows of the last positions (a multiple of the pool size)

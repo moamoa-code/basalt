@@ -134,7 +134,12 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    const unsigned z = 0x80008000u;
+    asm volatile("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(z));
+#else
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+#endif
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {

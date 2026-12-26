@@ -104,6 +104,10 @@ void Session::q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* 
 
 // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
 void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
+    if (w && w->type == 0) {   // F32 dense projection (e.g. indexer_compressor_{value,gate}.weight in Xylolabs Q3_K_M)
+        f32_gemm_rows(x, static_cast<const float*>(w->ptr), n_out, n_in, 1.0f, R, y, stream_);
+        return;
+    }
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
     if (!win(R) && q8_ok(w, n_in, n_out, R)) {

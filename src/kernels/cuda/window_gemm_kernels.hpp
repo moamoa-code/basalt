@@ -21,8 +21,13 @@ const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K);
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
     Kernel k;
-    if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
-    else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
+    if constexpr (TM) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC >= 90
+        k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
+#else
+        k.fn_tm = nullptr;
+#endif
+    } else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
     k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
     k.rs = RS;

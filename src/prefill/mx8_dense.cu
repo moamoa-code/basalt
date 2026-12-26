@@ -37,6 +37,16 @@
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::mxfp8 {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+bool dense_fits(int64_t, const DenseOut*, int) { return false; }
+bool dense_paired_shape_fits(int64_t, int64_t, const void*) { return false; }
+bool dense_paired_fits(int64_t, const DenseOut&) { return false; }
+bool dense_relu2_fits(int64_t, const void*, int64_t, const void*) { return false; }
+void dense(const DenseOut*, int, int64_t, const void*, int64_t, bool, void*) { basalt::log::error("basalt", "prefill mxfp8 dense requires sm_100+"); std::exit(1); }
+void dense_paired(const DenseOut&, int64_t, const void*, int64_t, bool, void*) { basalt::log::error("basalt", "prefill mxfp8 dense requires sm_100+"); std::exit(1); }
+void dense_relu2_mxfp8(const void*, int64_t, int64_t, const void*, int64_t, float, void*, void*) { basalt::log::error("basalt", "prefill mxfp8 dense requires sm_100+"); std::exit(1); }
+}  // namespace basalt::prefill::mxfp8
+#else
 namespace {
 namespace ft = basalt::kernels::fp8_tma;
 
@@ -626,3 +636,4 @@ void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* ac
 }
 
 }  // namespace basalt::prefill::mxfp8
+#endif

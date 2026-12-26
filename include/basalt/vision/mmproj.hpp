@@ -62,6 +62,7 @@ private:
     Hparams hp_;
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;
+    std::vector<std::vector<uint8_t>> deq_bufs_;
 };
 
 }  // namespace basalt::vision

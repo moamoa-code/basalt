@@ -12,6 +12,18 @@
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::mxfp8 {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+void plan_blocks(const int32_t*, int, int32_t*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void plan_blocks_w4(const int32_t*, int, int32_t*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void quantize_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_t*, const int32_t*, const int32_t*, int, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void quantize_rows(const float*, const int32_t*, int64_t, int64_t, int64_t, void*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void swiglu_clamped_quantize(const float*, const float*, int64_t, int64_t, float, void*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void write_table(const BlobTable&, unsigned long long*, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+void run(const Product&, void*) { basalt::log::error("basalt", "prefill mxfp8 requires sm_100+"); std::exit(1); }
+}  // namespace basalt::prefill::mxfp8
+#else
 namespace {
 
 constexpr int kTileTokens = 64;
@@ -926,3 +938,4 @@ void run(const Product& p, void* stream) {
 }
 
 }  // namespace basalt::prefill::mxfp8
+#endif

@@ -223,6 +223,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = (int) num_or(t.get("type_id"), 0);
         if (const Json* sh = t.get("shape"))
             for (const Json& d : sh->items) r.shape.push_back(d.u64());
+        while (r.shape.size() > 1 && r.shape.back() == 1) r.shape.pop_back();
         r.bytes = (uint64_t) num_or(t.get("bytes"), 0);
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;

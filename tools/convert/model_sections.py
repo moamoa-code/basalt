@@ -400,7 +400,7 @@ class Experts:
         if not exps:
             raise ConvertError("the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)")
         self.model = model
-        self.layers = list(layers) if layers is not None else list(range(1 + max(int(n.split(".")[1]) for n in exps)))
+        self.layers = list(layers) if layers is not None else sorted({int(n.split(".")[1]) for n in exps})
         if not self.layers:
             raise ConvertError("no layer holds routed experts")
         self.n_layers = len(self.layers)
@@ -415,7 +415,7 @@ class Experts:
             if any(n not in T for n in names):
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
             ts = [T[n] for n in names]
-            if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
+            if any(t.expected_bytes() is None or len(t.shape) < 3 or any(int(d) != 1 for d in t.shape[3:]) or int(t.shape[2]) != self.n_expert for t in ts):
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
             per = [t.expected_bytes() // self.n_expert for t in ts]
             blob = sum(per)

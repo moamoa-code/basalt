@@ -19,6 +19,29 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+namespace basalt::prefill::fp4 {
+bool tma_fits(int, int) { return false; }
+size_t a4_bytes(int64_t, int64_t, int) { return 0; }
+size_t scale_count(int64_t, int) { return 0; }
+void plan(const int32_t*, int, int32_t*, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void plan_blocks(const int32_t*, int, int32_t*, int32_t*, void*, int32_t*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void rebase(const int32_t*, int, int32_t*, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void quantize(const float*, const int32_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*, bool) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void quantize_f16(const uint16_t*, const int32_t*, const int32_t*, int, void*, float*, int64_t, int64_t, int64_t, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void quantize_tokens_f16(const uint16_t*, int64_t, int64_t, int64_t, void*, float*, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+size_t token_bytes(int64_t, int64_t) { return 0; }
+void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, float*, void*, bool) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void gather_tails(const Product&, size_t, float*, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void run(const Product&, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void run_experts(const Group&, int, int, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void run_batch_phase(const Batch&, void*, int, float*, const float*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void run_batch(const Batch&, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void run_batches_tp(const Batch*, int, const TpAmax&, void*) { basalt::log::error("basalt", "prefill fp4 requires sm_100+"); std::exit(1); }
+void warm() {}
+}  // namespace basalt::prefill::fp4
+#else
+
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -358,3 +381,5 @@ void warm() {
     (void) cudaGetLastError();
 }
 }  // namespace basalt::prefill::fp4
+
+#endif

@@ -8,6 +8,34 @@
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 120
+
+#include <stdexcept>
+
+namespace basalt::kernels::stq_detail {
+
+void stq_prompt_mxfp8_prepare_device() {}
+
+void stq_prompt_mxfp8_gemm(const StqDenseMat&, const void*, bool, float*, int64_t, int,
+                           const StqPromptScratch&, cudaStream_t) {
+    throw std::runtime_error("stq_prompt_mxfp8: requires sm_120+ (mxf8f6f4)");
+}
+
+void stq_prompt_mxfp8_swiglu(const StqDenseMat&, const StqDenseMat&, const void*, bool, float*,
+                             uint16_t*, int, const StqPromptScratch&, cudaStream_t) {
+    throw std::runtime_error("stq_prompt_mxfp8: requires sm_120+ (mxf8f6f4)");
+}
+
+void stq_prompt_mxfp8_mlp(const StqDenseMat&, const StqDenseMat&, const StqDenseMat&, const void*,
+                          bool, const float*, float, float*, int64_t, int,
+                          const StqPromptScratch&, cudaStream_t) {
+    throw std::runtime_error("stq_prompt_mxfp8: requires sm_120+ (mxf8f6f4)");
+}
+
+}  // namespace basalt::kernels::stq_detail
+
+#else
+
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda.h>
@@ -981,3 +1009,5 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
 }
 
 }  // namespace basalt::kernels::stq_detail
+
+#endif  // !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 120)
