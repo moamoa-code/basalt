@@ -155,6 +155,55 @@ void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n
 // The per-head products of the absorbed attention (k_b: 192 -> 512, v_b: 512 -> 256 per head): a chunk takes MMQ, a head at a time
 // over the rows of the step; a window keeps the kernel that rounds like the other single-row products.
 void Session::heads_product(const DevTensor* w, const float* x, int x_head_stride, int x_tok_stride, int H, int rows, int k, int R, float* y) {
+    static const bool heads_cublas_on = [] {
+        const char* e = std::getenv("BASALT_HY41_HEADS_CUBLAS");
+        return !(e && e[0] == '0');
+    }();
+    if (heads_cublas_on && blas_ && !win(R) && R >= 64 && R <= arows_ && w->type == 8 && !w->q8_planes &&
+        (k & 31) == 0 && (x_head_stride & 3) == 0 && (x_tok_stride & 3) == 0 && (((uintptr_t) x) & 15u) == 0) {
+        struct HeadsBuf {
+            void* w_buf = nullptr; size_t w_cap = 0;
+            void* x_buf = nullptr; size_t x_cap = 0;
+        };
+        static HeadsBuf hb[64];
+        const int dev = (card_ >= 0 && card_ < 64) ? m_.device() : 0;
+        if (dev >= 0 && dev < 64) {
+            constexpr int kHeadSlab = 512;
+            const int64_t w_elems = (int64_t) H * rows * k;
+            const size_t need_w = (size_t) w_elems * 2;
+            const size_t need_x = (size_t) H * std::min(R, kHeadSlab) * k * 2;
+            bool alloc_ok = true;
+            if (need_w > hb[dev].w_cap) {
+                if (hb[dev].w_buf) cudaFree(hb[dev].w_buf);
+                hb[dev].w_buf = nullptr; hb[dev].w_cap = 0;
+                if (cudaMalloc(&hb[dev].w_buf, need_w) == cudaSuccess) hb[dev].w_cap = need_w;
+                else { cudaGetLastError(); alloc_ok = false; }
+            }
+            if (alloc_ok && need_x > hb[dev].x_cap) {
+                if (hb[dev].x_buf) cudaFree(hb[dev].x_buf);
+                hb[dev].x_buf = nullptr; hb[dev].x_cap = 0;
+                if (cudaMalloc(&hb[dev].x_buf, need_x) == cudaSuccess) hb[dev].x_cap = need_x;
+                else { cudaGetLastError(); alloc_ok = false; }
+            }
+            if (alloc_ok && cublasSetStream(blas_, stream_) == CUBLAS_STATUS_SUCCESS) {
+                deq_q8_0_to_bf16(w->ptr, hb[dev].w_buf, w_elems >> 5, stream_);
+                const float alpha = 1.0f, beta = 0.0f;
+                bool gemm_ok = true;
+                for (int r0 = 0; r0 < R; r0 += kHeadSlab) {
+                    const int nb = std::min(kHeadSlab, R - r0);
+                    pack_heads_f32_to_bf16(x + (size_t) r0 * x_tok_stride, x_head_stride, x_tok_stride, H, nb, k, hb[dev].x_buf, stream_);
+                    const cublasStatus_t rc = cublasGemmStridedBatchedEx(
+                        blas_, CUBLAS_OP_T, CUBLAS_OP_N, rows, nb, k, &alpha,
+                        hb[dev].w_buf, CUDA_R_16BF, k, (long long) rows * k,
+                        hb[dev].x_buf, CUDA_R_16BF, k, (long long) nb * k,
+                        &beta, y + (size_t) r0 * H * rows, CUDA_R_32F, H * rows, (long long) rows,
+                        H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (rc != CUBLAS_STATUS_SUCCESS) { gemm_ok = false; break; }
+                }
+                if (gemm_ok) return;
+            }
+        }
+    }
     namespace mmq = basalt::prefill::mmq;
     if (!win(R) && R <= arows_ && mmq::built() && mmq::fits(w->type, rows)) {
         if (loaded_.insert({(int) w->type + 100 * card_, rows}).second) mmq::load(w->type, rows);

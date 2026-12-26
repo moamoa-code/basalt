@@ -743,40 +743,39 @@ void gemm_sm80_128x128_kernel(const Sm80Args p) {
 }
 
 // Fast Ampere sm_80 BF16 Tensor Core path for large Q8_0 prompt GEMMs (~241 TFLOPS vs ~102 TOPS custom INT8).
+// Coalesced: 8 threads per 32-element Q8 block (each thread loads 1 char4 and stores 1 uint2 = 4 BF16s).
 __global__ void deq_q8_a_bf16_kernel(const int8_t* __restrict__ x, const float* __restrict__ sc,
                                      __nv_bfloat16* __restrict__ out, int M, int K, int sc_ld) {
     const int kb = K >> 5;
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t tot = (int64_t) M * kb;
-    if (idx >= tot) return;
-    const int r = (int) (idx / kb), k = (int) (idx % kb);
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = t >> 3;
+    if (blk >= (int64_t) M * kb) return;
+    const int r = (int) (blk / kb), k = (int) (blk - (int64_t) r * kb);
     const float d = sc[(size_t) k * sc_ld + r];
-    const char4* src = reinterpret_cast<const char4*>(x + idx * 32);
-    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + idx * 32);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const char4 c = src[i];
-        dst[i * 2] = __floats2bfloat162_rn((float) c.x * d, (float) c.y * d);
-        dst[i * 2 + 1] = __floats2bfloat162_rn((float) c.z * d, (float) c.w * d);
-    }
+    const char4 c = reinterpret_cast<const char4*>(x)[t];
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn((float) c.x * d, (float) c.y * d);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn((float) c.z * d, (float) c.w * d);
+    uint2 pk;
+    pk.x = *reinterpret_cast<const uint32_t*>(&p0);
+    pk.y = *reinterpret_cast<const uint32_t*>(&p1);
+    reinterpret_cast<uint2*>(out)[t] = pk;
 }
 
 __global__ void deq_q8_b_bf16_kernel(const int8_t* __restrict__ w, const __half* __restrict__ sc,
                                      __nv_bfloat16* __restrict__ out, int N, int K, int sc_ld) {
     const int kb = K >> 5;
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t tot = (int64_t) N * kb;
-    if (idx >= tot) return;
-    const int r = (int) (idx / kb), k = (int) (idx % kb);
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = t >> 3;
+    if (blk >= (int64_t) N * kb) return;
+    const int r = (int) (blk / kb), k = (int) (blk - (int64_t) r * kb);
     const float d = __half2float(sc[(size_t) k * sc_ld + r]);
-    const char4* src = reinterpret_cast<const char4*>(w + idx * 32);
-    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + idx * 32);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const char4 c = src[i];
-        dst[i * 2] = __floats2bfloat162_rn((float) c.x * d, (float) c.y * d);
-        dst[i * 2 + 1] = __floats2bfloat162_rn((float) c.z * d, (float) c.w * d);
-    }
+    const char4 c = reinterpret_cast<const char4*>(w)[t];
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn((float) c.x * d, (float) c.y * d);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn((float) c.z * d, (float) c.w * d);
+    uint2 pk;
+    pk.x = *reinterpret_cast<const uint32_t*>(&p0);
+    pk.y = *reinterpret_cast<const uint32_t*>(&p1);
+    reinterpret_cast<uint2*>(out)[t] = pk;
 }
 
 bool try_cublas_bf16_sm80(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,
@@ -805,9 +804,14 @@ bool try_cublas_bf16_sm80(const Segment* seg, int nseg, int64_t w_cols, const vo
     cublasSetStream(ds.h, (cudaStream_t) stream);
     const size_t kSlabM = 4096;
     const size_t need_a = std::min<size_t>((size_t) rows, kSlabM) * (size_t) w_cols * sizeof(__nv_bfloat16);
-    size_t max_n = 0;
-    for (int i = 0; i < nseg; ++i) max_n = std::max<size_t>(max_n, (size_t) seg[i].rows);
-    const size_t need_b = max_n * (size_t) w_cols * sizeof(__nv_bfloat16);
+    size_t max_n = 0, sum_n = 0;
+    for (int i = 0; i < nseg; ++i) {
+        max_n = std::max<size_t>(max_n, (size_t) seg[i].rows);
+        sum_n += (size_t) seg[i].rows;
+    }
+    const size_t sum_b_bytes = sum_n * (size_t) w_cols * sizeof(__nv_bfloat16);
+    const bool hoist_a = (nseg > 1) && (nseg <= 16) && (sum_b_bytes <= (128u << 20));
+    const size_t need_b = hoist_a ? sum_b_bytes : (max_n * (size_t) w_cols * sizeof(__nv_bfloat16));
     if (need_a > ds.a_cap) {
         if (ds.a_buf) cudaFree(ds.a_buf);
         ds.a_buf = nullptr; ds.a_cap = 0;
@@ -827,24 +831,54 @@ bool try_cublas_bf16_sm80(const Segment* seg, int nseg, int64_t w_cols, const vo
     const float alpha = 1.0f;
     const float beta = (epi == Epilogue::Add) ? 1.0f : 0.0f;
     const cudaStream_t cs = (cudaStream_t) stream;
-    for (int i = 0; i < nseg; ++i) {
-        const Segment& s = seg[i];
-        const int64_t tot_b = s.rows * (w_cols >> 5);
-        deq_q8_b_bf16_kernel<<<(unsigned) ((tot_b + 255) / 256), 256, 0, cs>>>(
-            s.w, reinterpret_cast<const __half*>(s.w_scales_t), ds.b_buf, (int) s.rows, (int) w_cols,
-            (int) scale_plane_ld(s.rows));
+    if (hoist_a) {
+        size_t off_b[16];
+        size_t cur = 0;
+        for (int i = 0; i < nseg; ++i) {
+            off_b[i] = cur;
+            const Segment& s = seg[i];
+            const int64_t tot_b = s.rows * (w_cols >> 5);
+            deq_q8_b_bf16_kernel<<<(unsigned) ((tot_b * 8 + 255) / 256), 256, 0, cs>>>(
+                s.w, reinterpret_cast<const __half*>(s.w_scales_t), ds.b_buf + cur, (int) s.rows, (int) w_cols,
+                (int) scale_plane_ld(s.rows));
+            cur += (size_t) s.rows * (size_t) w_cols;
+        }
         for (int64_t m0 = 0; m0 < rows; m0 += (int64_t) kSlabM) {
             const int m = (int) std::min<int64_t>((int64_t) kSlabM, rows - m0);
             const int64_t tot_a = (int64_t) m * (w_cols >> 5);
-            deq_q8_a_bf16_kernel<<<(unsigned) ((tot_a + 255) / 256), 256, 0, cs>>>(
+            deq_q8_a_bf16_kernel<<<(unsigned) ((tot_a * 8 + 255) / 256), 256, 0, cs>>>(
                 a_codes + m0 * w_cols, a_sc + m0, ds.a_buf, m, (int) w_cols, a_sc_ld);
-            const cublasStatus_t rc = cublasGemmEx(
-                ds.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows, m, (int) w_cols, &alpha,
-                ds.b_buf, CUDA_R_16BF, (int) w_cols,
-                ds.a_buf, CUDA_R_16BF, (int) w_cols,
-                &beta, s.dst + m0 * s.ld_dst, CUDA_R_32F, (int) s.ld_dst,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            if (rc != CUBLAS_STATUS_SUCCESS) return false;
+            for (int i = 0; i < nseg; ++i) {
+                const Segment& s = seg[i];
+                const cublasStatus_t rc = cublasGemmEx(
+                    ds.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows, m, (int) w_cols, &alpha,
+                    ds.b_buf + off_b[i], CUDA_R_16BF, (int) w_cols,
+                    ds.a_buf, CUDA_R_16BF, (int) w_cols,
+                    &beta, s.dst + m0 * s.ld_dst, CUDA_R_32F, (int) s.ld_dst,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (rc != CUBLAS_STATUS_SUCCESS) return false;
+            }
+        }
+    } else {
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& s = seg[i];
+            const int64_t tot_b = s.rows * (w_cols >> 5);
+            deq_q8_b_bf16_kernel<<<(unsigned) ((tot_b * 8 + 255) / 256), 256, 0, cs>>>(
+                s.w, reinterpret_cast<const __half*>(s.w_scales_t), ds.b_buf, (int) s.rows, (int) w_cols,
+                (int) scale_plane_ld(s.rows));
+            for (int64_t m0 = 0; m0 < rows; m0 += (int64_t) kSlabM) {
+                const int m = (int) std::min<int64_t>((int64_t) kSlabM, rows - m0);
+                const int64_t tot_a = (int64_t) m * (w_cols >> 5);
+                deq_q8_a_bf16_kernel<<<(unsigned) ((tot_a * 8 + 255) / 256), 256, 0, cs>>>(
+                    a_codes + m0 * w_cols, a_sc + m0, ds.a_buf, m, (int) w_cols, a_sc_ld);
+                const cublasStatus_t rc = cublasGemmEx(
+                    ds.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.rows, m, (int) w_cols, &alpha,
+                    ds.b_buf, CUDA_R_16BF, (int) w_cols,
+                    ds.a_buf, CUDA_R_16BF, (int) w_cols,
+                    &beta, s.dst + m0 * s.ld_dst, CUDA_R_32F, (int) s.ld_dst,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (rc != CUBLAS_STATUS_SUCCESS) return false;
+            }
         }
     }
     return true;

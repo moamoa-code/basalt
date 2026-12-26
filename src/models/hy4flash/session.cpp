@@ -29,6 +29,7 @@ Session::~Session() {
         if (ids_st_) cudaStreamSynchronize(ids_st_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (ra_st_) cudaStreamSynchronize(ra_st_);
+        clear_dev_moe();
         ring_close();
         if (big_.rows) big_.release();
         if (tier_ && tier_->pool()) tier_->pool()->warm_stop();

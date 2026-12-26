@@ -90,5 +90,7 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// Fuse gate, up, and down dequantization of a single expert into one launch when L.gu_type == L.d_type (432 tiles on Hy4.1).
+void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn, void* stream);
 
 }  // namespace basalt::kernels

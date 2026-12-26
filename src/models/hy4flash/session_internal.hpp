@@ -29,6 +29,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
@@ -442,7 +443,11 @@ private:
     bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
-    void moe_head(int l, int R, bool prompt);
+    void moe_head(int l, int R, bool prompt, bool ring_doorbell = true);
+    bool ensure_dev_moe();
+    void clear_dev_moe();
+    bool dev_moe_ok(int tl) const;
+    void dev_moe_run(int l, int tl, int R);
     void moe_tail(int l, int R);
 
     // ---- CUDA graphs of a decode window's layers: the stretches with no position in them, captured once per layer and row
@@ -616,12 +621,12 @@ private:
     float* ex_rows_ = nullptr;
     // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
     // intermediate, and the stream and events that overlap them
-    uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
+    uint16_t *stq_dq_gu_[kStqDqSlots] = {}, *stq_dq_dn_[kStqDqSlots] = {};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
     uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
-    cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
@@ -634,6 +639,13 @@ private:
     std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
     const float** rowptr_d_ = nullptr;
     const float** h_rowptr_ = nullptr;
+    // Device-side STQ v8 decode (eliminates host doorbell + splits graphs into 1 per SWA / 2 per sparse layer)
+    bool dev_moe_checked_ = false;
+    std::vector<uint8_t> dev_moe_layer_;
+    kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;
+    unsigned long long* d_v8_ptrs_ = nullptr;
+    void* d_dev_plan_ = nullptr;
+    const float** d_dev_rowptrs_ = nullptr;
     WindowPlan* h_plan_ = nullptr;
     float* h_rw_ = nullptr;
     int32_t *h_ids_ = nullptr, *d_ids_ = nullptr;

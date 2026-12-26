@@ -182,6 +182,25 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             pos += i1 - i0;
         }
     };
+    static const bool interleave_on = [] {
+        const char* e = std::getenv("BASALT_HY41_STQ_INTERLEAVE");
+        return !(e && e[0] == '0');
+    }();
+    if (interleave_on && other.size() >= 4) {
+        // Interleave largest and smallest Phase-2 experts so big GEMMs cover dequant latency of all ring slots
+        std::sort(other.begin(), other.end(), [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+        std::vector<ActiveExp> inter;
+        inter.reserve(other.size());
+        size_t lo = 0, hi = other.size() - 1;
+        while (lo <= hi) {
+            inter.push_back(other[lo]);
+            if (lo < hi) inter.push_back(other[hi]);
+            ++lo;
+            if (hi == 0) break;
+            --hi;
+        }
+        other.swap(inter);
+    }
     assign_rows(res_small);
     assign_rows(other);
     if (sp) assign_rows(peer_list);
@@ -417,12 +436,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
             }
-            // large: FP16 dequant in the double-buffered ring on the dequant stream, the clamped-SwiGLU GEMMs on st
-            const int d = (int) (stq_dq_seq_++ & 1);
+            // large: FP16 dequant in the 4-slot ring on the dequant stream, the clamped-SwiGLU GEMMs on st
+            const int d = (int) (stq_dq_seq_++ % (uint64_t) kStqDqSlots);
             if (staged) cudaStreamWaitEvent(stq_dq_stream_, staged->copied, 0);
             cudaStreamWaitEvent(stq_dq_stream_, stq_dq_free_[d], 0);
-            kernels::exl3_dequant_gu_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_stream_);
-            kernels::exl3_dequant_down_f16(ae.Lb, blob_dev, stq_dq_dn_[d], stq_dq_stream_);
+            kernels::exl3_dequant_expert_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_dn_[d], stq_dq_stream_);
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
             if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
             cudaStreamWaitEvent(st, stq_dq_done_[d], 0);
@@ -436,13 +454,21 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 }
                 if (stq_x_f16_) gather_f16_to_f16(stq_x_f16_, chunk_tok, x_f16, nc, L, st);
                 else gather_f32_to_f16(xlat_, chunk_tok, x_f16, nc, L, st);
+                static const bool stq_gu_f16 = [] {
+                    const char* e = std::getenv("BASALT_HY41_STQ_GU_F16");
+                    return !(e && e[0] == '0');
+                }();
                 if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, nc, L, &one, stq_dq_gu_[d], CUDA_R_16F,
-                                 L, x_f16, CUDA_R_16F, L, &zero, stq_gu_, CUDA_R_32F, 2 * F, CUBLAS_COMPUTE_32F,
+                                 L, x_f16, CUDA_R_16F, L, &zero, stq_gu_,
+                                 stq_gu_f16 ? CUDA_R_16F : CUDA_R_32F, 2 * F, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                     err = "the gate/up GEMM failed in the STQ prompt";
                     return false;
                 }
-                swiglu_interleaved_clamped_f16((const float*) stq_gu_, h_f16, nc, F, limit, st);
+                if (stq_gu_f16)
+                    swiglu_interleaved_clamped_f16_in_f16((const uint16_t*) stq_gu_, h_f16, nc, F, limit, st);
+                else
+                    swiglu_interleaved_clamped_f16((const float*) stq_gu_, h_f16, nc, F, limit, st);
                 if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, L, nc, F, &one, stq_dq_dn_[d], CUDA_R_16F,
                                  F, h_f16, CUDA_R_16F, F, &zero,
                                  pair_rows_ + (size_t) (epos + r0) * (size_t) L, CUDA_R_32F, L,

@@ -5,6 +5,7 @@
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -488,13 +489,61 @@ __global__ void k_f32_to_f16_scalar_kernel(const float* __restrict__ x, uint16_t
 
 // a launch's rows gathered from the chunk's fp16 latent rows: eight values a thread on the fast path (a uint4 load
 // and store each), one a thread otherwise
-__global__ void k_gather_f16_to_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
-                                                uint4* __restrict__ dst, int64_t rows, int n8) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n8) return;
-    const int64_t r = blockIdx.y;
-    if (r >= rows) return;
-    dst[(size_t) r * (size_t) n8 + (size_t) c] = x[(size_t) tok[r] * (size_t) n8 + (size_t) c];
+__global__ void k_gather_f16_to_f16_vec8_exact_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                      uint4* __restrict__ dst, int n8) {
+    const int64_t r = blockIdx.x;
+    const int c = threadIdx.x;
+    dst[r * (int64_t) n8 + c] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
+}
+
+__global__ void k_gather_f16_to_f16_vec8_1d_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                   uint4* __restrict__ dst, int64_t total, int n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n8;
+    const int c = (int) (i - r * n8);
+    dst[i] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
+}
+
+// Vectorized SwiGLU for FP16 interleaved (gate, up) -> FP16 output (4 pairs per thread via uint4 load / uint2 store).
+__global__ void k_swiglu_interleaved_clamped_f16_in_f16_vec4(const uint4* __restrict__ gu, uint2* __restrict__ h,
+                                                             int64_t n4, float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint4 v = gu[i];
+    const __half2 p0 = *reinterpret_cast<const __half2*>(&v.x);
+    const __half2 p1 = *reinterpret_cast<const __half2*>(&v.y);
+    const __half2 p2 = *reinterpret_cast<const __half2*>(&v.z);
+    const __half2 p3 = *reinterpret_cast<const __half2*>(&v.w);
+    auto act = [limit](__half2 p) -> float {
+        const float2 f = __half22float2(p);
+        float g = f.x, u = f.y;
+        if (limit > 0.f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        return g / (1.f + __expf(-g)) * u;
+    };
+    const __half2 o0 = __floats2half2_rn(act(p0), act(p1));
+    const __half2 o1 = __floats2half2_rn(act(p2), act(p3));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out.y = *reinterpret_cast<const uint32_t*>(&o1);
+    h[i] = out;
+}
+
+__global__ void k_swiglu_interleaved_clamped_f16_in_f16_scalar(const uint16_t* __restrict__ gu, uint16_t* __restrict__ h,
+                                                               int64_t n, float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __half2float(__ushort_as_half(gu[2 * i]));
+    float u = __half2float(__ushort_as_half(gu[2 * i + 1]));
+    if (limit > 0.f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float v = g / (1.f + __expf(-g)) * u;
+    h[i] = __half_as_ushort(__float2half_rn(v));
 }
 
 __global__ void k_gather_f16_to_f16_scalar_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ tok,
@@ -536,6 +585,19 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
     k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
 }
 
+void swiglu_interleaved_clamped_f16_in_f16(const uint16_t* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) gu & 15u) == 0) && (((uintptr_t) h & 7u) == 0)) {
+        const int64_t n4 = n >> 2;
+        k_swiglu_interleaved_clamped_f16_in_f16_vec4<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint4*) gu, (uint2*) h, n4, limit);
+    } else {
+        k_swiglu_interleaved_clamped_f16_in_f16_scalar<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            gu, h, n, limit);
+    }
+}
+
 void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
     if (total <= 0) return;
     if ((total & 3) == 0 && (((uintptr_t) x & 15) == 0) && (((uintptr_t) dst & 7) == 0)) {
@@ -547,12 +609,69 @@ void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
     }
 }
 
+// Coalesced Q8_0 (34B blocks: 2B half scale + 32B int8 qs) -> BF16 (8 threads per block, 4 elements/thread).
+__global__ void k_deq_q8_0_to_bf16(const uint8_t* __restrict__ w, __nv_bfloat16* __restrict__ dst, int64_t n_blocks) {
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = t >> 3;
+    if (blk >= n_blocks) return;
+    const int sub = (int) (t & 7);
+    const uint8_t* bp = w + blk * 34;
+    const float d = __half2float(*reinterpret_cast<const __half*>(bp));
+    const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2 + sub * 4);
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn((float) qs[0] * d, (float) qs[1] * d);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn((float) qs[2] * d, (float) qs[3] * d);
+    uint2 pk;
+    pk.x = *reinterpret_cast<const uint32_t*>(&p0);
+    pk.y = *reinterpret_cast<const uint32_t*>(&p1);
+    reinterpret_cast<uint2*>(dst)[t] = pk;
+}
+
+// Pack token-major FP32 [nb, H, x_head_stride] (first k dims) -> head-major BF16 [H, nb, k].
+__global__ void k_pack_heads_f32_to_bf16_vec4(const float* __restrict__ x, int x_head_stride, int x_tok_stride,
+                                              int H, int nb, int k4, uint2* __restrict__ dst) {
+    const int64_t total = (int64_t) H * nb * k4;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int c4 = (int) (i % k4);
+    const int64_t rn = i / k4;
+    const int r = (int) (rn % nb);
+    const int h = (int) (rn / nb);
+    const float4 v = *reinterpret_cast<const float4*>(x + (size_t) r * x_tok_stride + (size_t) h * x_head_stride + c4 * 4);
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 pk;
+    pk.x = *reinterpret_cast<const uint32_t*>(&p0);
+    pk.y = *reinterpret_cast<const uint32_t*>(&p1);
+    dst[i] = pk;
+}
+
+void deq_q8_0_to_bf16(const void* w_q8_0, void* dst_bf16, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0) return;
+    const int64_t threads = n_blocks * 8;
+    k_deq_q8_0_to_bf16<<<(unsigned) ((threads + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) w_q8_0, (__nv_bfloat16*) dst_bf16, n_blocks);
+}
+
+void pack_heads_f32_to_bf16(const float* x, int x_head_stride, int x_tok_stride, int H, int nb, int k, void* dst_bf16, void* stream) {
+    if (H <= 0 || nb <= 0 || k <= 0) return;
+    const int k4 = k >> 2;
+    const int64_t total = (int64_t) H * nb * k4;
+    k_pack_heads_f32_to_bf16_vec4<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        x, x_head_stride, x_tok_stride, H, nb, k4, (uint2*) dst_bf16);
+}
+
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     if (rows <= 0 || n <= 0) return;
-    if ((n & 7) == 0 && rows <= 65535 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
         const int n8 = n >> 3;
-        k_gather_f16_to_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0,
-                                          (cudaStream_t) stream>>>((const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+        if (n8 <= 512 && (n8 & 31) == 0 && rows <= 65535) {
+            k_gather_f16_to_f16_vec8_exact_kernel<<<(unsigned) rows, (unsigned) n8, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, n8);
+        } else {
+            const int64_t total = rows * (int64_t) n8;
+            k_gather_f16_to_f16_vec8_1d_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, total, n8);
+        }
     } else {
         const int64_t total = rows * (int64_t) n;
         k_gather_f16_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(

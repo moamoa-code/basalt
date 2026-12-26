@@ -224,6 +224,9 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
 /// dst[r][c] = x_f16[tok[r] * n + c], r < rows: a launch's rows gathered from the chunk's FP16 latent rows.
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
+void deq_q8_0_to_bf16(const void* w_q8_0, void* dst_bf16, int64_t n_blocks, void* stream);
+void pack_heads_f32_to_bf16(const float* x, int x_head_stride, int x_tok_stride, int H, int nb, int k, void* dst_bf16, void* stream);
+void swiglu_interleaved_clamped_f16_in_f16(const uint16_t* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 
