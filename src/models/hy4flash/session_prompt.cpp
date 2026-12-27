@@ -147,6 +147,8 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     if (tier_) {
         std::string e;
+        clear_dev_moe();
+        drop_solo_graphs();
         tier_->reclaim(e);
         tier_->grow();
     }
@@ -280,7 +282,11 @@ void Session::release_prompt_card() {
     big_.release();
     if (tier_) {
         std::string e;
-        if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+        if (lent_) {
+            clear_dev_moe();
+            drop_solo_graphs();
+            if (!tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+        }
         tier_->grow();   // the slots beside the base arena, if a short prompt took them
     }
     lent_ = false;
@@ -397,7 +403,11 @@ void Session::images_done() {
     m_.encoder().release();
     if (!vis_shrunk_) return;
     std::string e;
-    if (vis_lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+    if (vis_lent_) {
+        clear_dev_moe();
+        drop_solo_graphs();
+        if (!tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+    }
     tier_->grow();
     vis_lent_ = vis_shrunk_ = false;
 }

@@ -456,8 +456,12 @@ private:
     }
     cudaEvent_t hint_event(int tl) const { return (tl & 1) ? ids_done_ : ids_ev_; }
     void moe_router(int l, int R, int32_t* ids, float* weights, bool lossy);
-    void moe_head(int l, int R, bool prompt);
+    void moe_head(int l, int R, bool prompt, bool ring_doorbell = true);
     void moe_tail(int l, int R);
+    bool ensure_dev_moe();
+    void clear_dev_moe();
+    bool dev_moe_ok(int tl) const;
+    void dev_moe_run(int l, int tl, int R);
 
     // ---- CUDA graphs of a decode window's layers: the stretches with no position in them, captured once per layer and row
     // count and replayed (the launches of a token were ~2,200 one by one, and the host's launch rate set the pace).
@@ -654,6 +658,12 @@ private:
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
     cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
+    bool dev_moe_checked_ = false;
+    std::vector<uint8_t> dev_moe_layer_;
+    kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;
+    unsigned long long* d_v8_ptrs_ = nullptr;
+    void* d_dev_plan_ = nullptr;
+    const float** d_dev_rowptrs_ = nullptr;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
     uint32_t* ra_mark_ = nullptr;

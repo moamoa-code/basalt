@@ -32,6 +32,7 @@ Session::~Session() {
         ring_close();
         if (big_.rows) big_.release();
         if (tier_ && tier_->pool()) tier_->pool()->warm_stop();
+        clear_dev_moe();
         release_slot_state();
         for (Stage& b : stage_) {
             if (b.copied) cudaEventDestroy(b.copied);

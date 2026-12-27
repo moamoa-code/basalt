@@ -186,7 +186,90 @@ void Session::moe_router(int l, int R, int32_t* ids, float* weights, bool lossy)
 
 // The router, routed_down and, for a window, its first group to the host; the shared expert behind them, which runs while
 // the host places the experts. No position in it: a decode window replays it from a graph.
-void Session::moe_head(int l, int R, bool prompt) {
+void Session::clear_dev_moe() {
+    if (d_v8_descs_) { cudaFree(d_v8_descs_); d_v8_descs_ = nullptr; }
+    if (d_v8_ptrs_) { cudaFree(d_v8_ptrs_); d_v8_ptrs_ = nullptr; }
+    if (d_dev_plan_) { cudaFree(d_dev_plan_); d_dev_plan_ = nullptr; }
+    if (d_dev_rowptrs_) { cudaFree(d_dev_rowptrs_); d_dev_rowptrs_ = nullptr; }
+    dev_moe_layer_.clear();
+    dev_moe_checked_ = false;
+}
+
+bool Session::ensure_dev_moe() {
+    if (dev_moe_checked_) return !dev_moe_layer_.empty();
+    dev_moe_checked_ = true;
+    if (split_ || !tier_ || !m_.has_stq_layers() || !ex_scr_ || !ex_rows_) return false;
+    const int n_moe = tier_n_c_;
+    const int NE = g_.n_expert, L = g_.n_latent, F = g_.n_ff_exp;
+    if (n_moe <= 0 || NE <= 0 || NE > 512) return false;
+    std::vector<uint8_t> ok_layer((size_t) n_moe, 0);
+    std::vector<kernels::Exl3ExpertDesc> h_descs((size_t) n_moe * (size_t) NE);
+    std::vector<unsigned long long> h_ptrs((size_t) n_moe * (size_t) NE, 0ULL);
+    int n_ok = 0;
+    for (int tl = 0; tl < n_moe; ++tl) {
+        const int l = tier_lo_c_ + tl;
+        if (tier_->peer_for(tl)) continue;
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        if (!el.has_per_expert() || !kernels::cpu::stq_pair_supported(el.gu_type_of(0))) continue;
+        bool all_dev = true;
+        for (int e = 0; e < NE; ++e) {
+            const int gt = el.gu_type_of(e), dt = el.d_type_of(e);
+            if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt)) { all_dev = false; break; }
+            const auto src = tier_->locate(tl, e);
+            if (!src.dev) { all_dev = false; break; }
+            const size_t idx = (size_t) tl * (size_t) NE + (size_t) e;
+            h_descs[idx] = kernels::exl3_expert_desc_pair1(gt, dt, L, F);
+            h_ptrs[idx] = (unsigned long long) src.dev;
+        }
+        if (all_dev) { ok_layer[(size_t) tl] = 1; ++n_ok; }
+    }
+    if (n_ok == 0) return false;
+    const size_t cap = (size_t) kMaxWindow * (size_t) g_.n_used;
+    const size_t plan_bytes = ((cap + 2) + cap + cap + 4 + 8) * sizeof(int32_t) + cap * sizeof(unsigned long long);
+    std::vector<const float*> h_rowptrs(cap);
+    for (size_t r = 0; r < cap; ++r) h_rowptrs[r] = ex_rows_ + r * (size_t) L;
+    if (cudaMalloc(&d_v8_descs_, h_descs.size() * sizeof(kernels::Exl3ExpertDesc)) != cudaSuccess ||
+        cudaMalloc(&d_v8_ptrs_, h_ptrs.size() * sizeof(unsigned long long)) != cudaSuccess ||
+        cudaMalloc(&d_dev_plan_, plan_bytes) != cudaSuccess ||
+        cudaMalloc(&d_dev_rowptrs_, cap * sizeof(const float*)) != cudaSuccess) {
+        cudaGetLastError();
+        clear_dev_moe();
+        dev_moe_checked_ = true;
+        return false;
+    }
+    basalt::core::device_copy(d_v8_descs_, h_descs.data(), h_descs.size() * sizeof(kernels::Exl3ExpertDesc), cudaMemcpyHostToDevice);
+    basalt::core::device_copy(d_v8_ptrs_, h_ptrs.data(), h_ptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+    basalt::core::device_copy(d_dev_rowptrs_, h_rowptrs.data(), cap * sizeof(const float*), cudaMemcpyHostToDevice);
+    kernels::moe_plan_warm(NE);
+    dev_moe_layer_ = std::move(ok_layer);
+    basalt::log::info("basalt hy4flash", "device-side STQ v8 CUDA-graph decode enabled for %d/%d MoE layers (all VRAM resident)", n_ok, n_moe);
+    return true;
+}
+
+bool Session::dev_moe_ok(int tl) const {
+    return !split_ && !lossy_ && !dev_moe_layer_.empty() && tl >= 0 && (size_t) tl < dev_moe_layer_.size() &&
+           dev_moe_layer_[(size_t) tl] && d_v8_descs_ && d_v8_ptrs_ && d_dev_plan_ && d_dev_rowptrs_;
+}
+
+void Session::dev_moe_run(int l, int tl, int R) {
+    const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp, NE = g_.n_expert;
+    const int cap = R * K;
+    const size_t max_cap = (size_t) kMaxWindow * (size_t) K;
+    auto* base = (uint8_t*) d_dev_plan_;
+    auto* p_ptr = (unsigned long long*) base;
+    auto* p_start = (int32_t*) (p_ptr + max_cap);
+    auto* p_counts = p_start + (max_cap + 2);
+    auto* p_dst = p_counts + 4;
+    auto* p_tok = p_dst + max_cap;
+    kernels::moe_plan(ids_, R, K, NE, d_v8_ptrs_ + (size_t) tl * (size_t) NE,
+                      p_ptr, p_start, p_counts, p_dst, p_tok, stream_);
+    kernels::exl3_expert_grouped_v8_dev(L, F, d_v8_descs_ + (size_t) tl * (size_t) NE, ids_,
+                                        p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap,
+                                        xlat_, ex_scr_, ex_rows_, stream_, cap, g_.clamp_exp[(size_t) l]);
+    weighted_sum_window(d_dev_rowptrs_, rw_, R, K, L, lat_out_, stream_);
+}
+
+void Session::moe_head(int l, int R, bool prompt, bool ring_doorbell) {
     namespace mmq = basalt::prefill::mmq;
     const int E = g_.n_embd, K = g_.n_used, L = g_.n_latent;
     moe_router(l, R, ids_, rw_, lossy_ && !prompt);
@@ -232,7 +315,7 @@ void Session::moe_head(int l, int R, bool prompt) {
     } else {
         quant_n(R);
         gemm_n(wrd, xlat_, L, R);
-        if (!prompt) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
+        if (!prompt && ring_doorbell) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
         if (win(R) && q8p_pair(wsg, wsu)) {
             q8p_mmvq_pair(wsg, wsu, xq_n_, sg, g_.n_ff_exp, su, g_.n_ff_exp, E, R);
         } else {
@@ -297,7 +380,50 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
     }
+    ensure_dev_moe();
+    const bool use_dev = dev_moe_ok(tl);
     float *xa = X_, *xb = Xn_;
+    if (use_dev) {
+        // Zero-host-sync path: entire SWA layer in one CUDA graph, sparse layer in two graphs (no doorbell, no Graph 2).
+        if (g_.swa[(size_t) l]) {
+            if (!replay(l, R, 0, [&] {
+                    bk::hc_mixes_plain(xa, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                    bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                    std::string e;
+                    attention_step(l, pos0, R, 0, e, kQuery | kCells | kDevMeta | kOutput | kRaw);
+                    add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+                    bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                    bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                    moe_head(l, R, false, /*ring_doorbell=*/false);
+                    dev_moe_run(l, tl, R);
+                    gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+                    add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xb, coef_, bk::kHcCoef, R, E, xa, stream_);
+                }, err))
+                return false;
+        } else {
+            if (!replay(l, R, 0, [&] {
+                    bk::hc_mixes_plain(xa, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                    bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                    std::string e;
+                    attention_step(l, pos0, R, 0, e, kQuery);
+                }, err))
+                return false;
+            if (!attention_step(l, pos0, R, 0, err, kCells)) return false;
+            if (!replay(l, R, 1, [&] {
+                    std::string e;
+                    attention_step(l, pos0, R, 0, e, kOutput | kRaw);
+                    add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+                    bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                    bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                    moe_head(l, R, false, /*ring_doorbell=*/false);
+                    dev_moe_run(l, tl, R);
+                    gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+                    add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xb, coef_, bk::kHcCoef, R, E, xa, stream_);
+                }, err))
+                return false;
+        }
+        return true;
+    }
     const auto head = [&] {
         moe_head(l, R, false);
         const int k = l + 1;
