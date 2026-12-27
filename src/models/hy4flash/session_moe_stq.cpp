@@ -220,6 +220,21 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             pos += i1 - i0;
         }
     };
+    if (other.size() >= 4) {
+        // Interleave largest and smallest Phase-2 experts so wide GEMMs hide ring dequant latency.
+        std::sort(other.begin(), other.end(), [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+        std::vector<ActiveExp> inter;
+        inter.reserve(other.size());
+        size_t lo = 0, hi = other.size() - 1;
+        while (lo <= hi) {
+            inter.push_back(other[lo]);
+            if (lo < hi) inter.push_back(other[hi]);
+            ++lo;
+            if (hi == 0) break;
+            --hi;
+        }
+        other.swap(inter);
+    }
     assign_rows(res_small);
     assign_rows(other);
     assign_rows(file_exps);
@@ -436,12 +451,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
             }
-            // large: FP16 dequant in the double-buffered ring on the dequant stream, the clamped-SwiGLU GEMMs on st
-            const int d = (int) (stq_dq_seq_++ & 1);
+            // large: FP16 dequant in the ring on the dequant stream, the clamped-SwiGLU GEMMs on st
+            const int d = (int) (stq_dq_seq_++ % (uint64_t) kStqDqSlots);
             if (staged) cudaStreamWaitEvent(stq_dq_stream_, staged->copied, 0);
             cudaStreamWaitEvent(stq_dq_stream_, stq_dq_free_[d], 0);
-            kernels::exl3_dequant_gu_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_stream_);
-            kernels::exl3_dequant_down_f16(ae.Lb, blob_dev, stq_dq_dn_[d], stq_dq_stream_);
+            kernels::exl3_dequant_expert_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_dn_[d], stq_dq_stream_);
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
             if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
             cudaStreamWaitEvent(st, stq_dq_done_[d], 0);
